@@ -258,6 +258,12 @@ pub(crate) enum Prefetch {
     Off,
 }
 pub(crate) static PREFETCH: GucSetting<Prefetch> = GucSetting::<Prefetch>::new(Prefetch::Auto);
+/// This library's version, for `calipers.version`: a server goes on with the library it loaded when the file is replaced, and Postgres 17 cannot tell a library's version.
+const VERSION: &std::ffi::CStr = match std::ffi::CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+    Ok(v) => v,
+    Err(_) => panic!("a version holds no NUL"),
+};
+static VERSION_SHOWN: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(Some(VERSION));
 /// For tests: the point at which a calipers operation fails on purpose (see `fault`).
 static FAULT: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(None);
 
@@ -366,6 +372,14 @@ pub extern "C-unwind" fn _PG_init() {
         1_000_000,
         GucContext::Userset,
         GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"calipers.version",
+        c"The version of the calipers library that this session runs (read-only).",
+        c"The catalog (pg_extension) can show another version: a server with pg_calipers in shared_preload_libraries goes on with the library it started with until it restarts.",
+        &VERSION_SHOWN,
+        GucContext::Internal,
+        GucFlags::DISALLOW_IN_FILE,
     );
     GucRegistry::define_string_guc(
         c"calipers.cache_dir",

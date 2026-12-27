@@ -84,8 +84,8 @@ indexes built before an upgrade, are not checked, so run `calipers_verify` on ea
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). The code of 0.5.0, which is that of 0.4.0 under the new name, passed the whole `tests/once.py` with
-pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too. 0.6.0 (new
-format marks, and the preload fix) passed it on 18.7 with pgvector 0.8.7: 361 checks.
+pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too. 0.6.0 passed it
+with pgvector 0.8.7: 362 checks on 18.7, and 361 on 17 (X68 skipped).
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
@@ -2557,9 +2557,8 @@ Replace the library first. Then have the server run it, and then update the cata
    If it is not there, sessions take the new library when they connect again.
 2. Run `ALTER EXTENSION pg_calipers UPDATE`.
 
-On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_calipers'` tells which library a session runs, once it has loaded
-it (`LOAD 'pg_calipers'`). `tools/calipers_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
-tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
+`SHOW calipers.version` tells which library a session runs, once it has loaded it (`LOAD 'pg_calipers'`). A library from before 0.6.0 does not have this setting.
+`tools/calipers_migrate.py` compares it with the catalog's version and stops if the library is the older one.
 
 ### To 0.6.0
 

@@ -14905,6 +14905,15 @@ def t_t10_library_behind():
     n.stop()
     n.start()
     codes = [move(n, s)[0] for s in ("build", "switch")]
+    with n.connect() as c:
+        c.execute("LOAD 'pg_calipers'")
+        runs = c.execute("SHOW calipers.version").fetchone()[0]
+        try:
+            c.execute("SET calipers.version = '9.9.9'")
+            refused = "no error"
+        except psycopg.Error as e:
+            refused = str(e)
+    check("T10: calipers.version is the version of the library that runs, and nobody sets it", runs == shown and "cannot be changed" in refused, f"{runs}, the catalog {shown}; {refused.strip()[:120]}")
     check("T10: where the server still runs an older library than its catalog shows, the tool stops and says to restart; then it goes on", old[0] and "Restart the server" in old[1] and "calipers" not in auto and codes == [0, 0] and methods(n) == ["calipers"],
           f"the catalog shows {shown}; {old[1].strip()[:200]}; after a restart {codes}")
     n.destroy()
