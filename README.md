@@ -1,6 +1,6 @@
 # pg_calipers
 
-A Postgres index access method for pgvector columns on the [`calipers`](https://github.com/devanshuDesai/proven)
+A Postgres index access method for pgvector columns on the [`calipers`](https://github.com/devanshuDesai/calipers)
 kernel, whose answers come with bounds. With the default settings an index scan is meant to
 return the rows `ORDER BY embedding <-> $1 LIMIT k` returns without an index, and with a sound
 cache file did on every query tested, on the builds tested; a setting trades some of them for
@@ -30,7 +30,7 @@ near those lengths, and the index's bounds would not hold against them.) Measure
 does worse than other indexes, are in the benchmark repository's [`research/vec/REPORT.md`](https://github.com/devanshuDesai/open-search-bench/blob/main/research/vec/REPORT.md).
 
 **This extension was named pg_proven until version 0.5.0**, and its kernel `proven`. The versions 0.1.0 to 0.4.0 that this file names, and
-the benchmark repository's records, are of that name. [From pg_proven](#from-pg_proven) tells how to move.
+the benchmark repository's records, are of that name. 0.6.0 reads no index that an earlier version made: see [Upgrading](#upgrading).
 
 ```sql
 CREATE EXTENSION vector;
@@ -70,7 +70,7 @@ package for the Postgres of apt.postgresql.org, Debian, Ubuntu and the official 
 
 ```dockerfile
 FROM pgvector/pgvector:pg18-trixie
-ADD https://github.com/devanshuDesai/pg_proven/releases/download/vVERSION/postgresql-18-pg-calipers_VERSION_amd64.deb /tmp/pg_calipers.deb
+ADD https://github.com/devanshuDesai/pg_calipers/releases/download/vVERSION/postgresql-18-pg-calipers_VERSION_amd64.deb /tmp/pg_calipers.deb
 RUN dpkg -i /tmp/pg_calipers.deb && rm /tmp/pg_calipers.deb
 ```
 
@@ -84,13 +84,14 @@ indexes built before an upgrade, are not checked, so run `calipers_verify` on ea
 upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). The code of 0.5.0, which is that of 0.4.0 under the new name, passed the whole `tests/once.py` with
-pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too.
+pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too. 0.6.0 (new
+format marks, and the preload fix) passed it on 18.7 with pgvector 0.8.7: 361 checks.
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
 
 ```bash
-git clone https://github.com/devanshuDesai/pg_proven pg_calipers && cd pg_calipers
+git clone https://github.com/devanshuDesai/pg_calipers pg_calipers && cd pg_calipers
 cargo install --locked cargo-pgrx --version 0.20.1
 cargo pgrx init --pg18 $(which pg_config)
 cargo pgrx install --release --pg-config $(which pg_config)
@@ -111,7 +112,7 @@ query) is priced out rather than also marked disabled, as 17's planner has no di
 alone: with `enable_seqscan` off, 18 takes such a path, and its bitmap is every page of the table.)
 
 The kernel is a Git dependency pinned to a revision (`Cargo.toml`). How the kernel bounds a row is
-in its [README](https://github.com/devanshuDesai/proven#how-it-works).
+in its [README](https://github.com/devanshuDesai/calipers#how-it-works).
 
 ### Roles that are not superusers
 
@@ -580,7 +581,7 @@ result is the same as before. Rows at an equal distance can come in another orde
   sketches it reads a few rows a list (about two in a hundred at Cohere 10M with 256-bit
   sketches). Each row's levels lie together in one record (the kernel's build since aef3d3e), so
   such a row costs one page, not a page a level. Each row's first level is also stored a second
-  time, the rows side by side, in sections of its own (format `PROVEN08`, kernel 762872f). A
+  time, the rows side by side, in sections of its own (kernel 762872f). A
   search that reads every row of a list (an exact search, one that proves, `within`, a list read
   before there is a bar) reads that copy and not the records. The copy costs 144 bytes a row; on
   Cohere 1M it makes an exact search take 15.3 ms against 29.6 with records only, and approximate
@@ -893,9 +894,9 @@ result is the same as before. Rows at an equal distance can come in another orde
   that maps the file later checks the basis again, and `calipers_verify` checks it with the rest of
   the file. An insert into a format 4 index still checks the whole model it copies.
 
-  `WITH (read_checks = false)` builds an index without them (the PROVEN08 layout): no cost at
+  `WITH (read_checks = false)` builds an index without them (the CALIPR08 layout): no cost at
   each read, and the cache is still checked whole when a server first maps it and by
-  `calipers_verify`. Builds before 762872f do not read this layout either (see Upgrading).
+  `calipers_verify`.
 - **An int16 copy of the basis (`int16_basis`, on by default since 0.4.0).** Before it reads a row, a
   search rotates the query with the index's basis. An index of format 5 with read checks, built on x86 with AVX2,
   also keeps the basis in the cache in 16-bit integers, half the
@@ -913,7 +914,7 @@ result is the same as before. Rows at an equal distance can come in another orde
   basis too (6.4 MB), as it does after a search with `calipers.int16_basis` off. At 3,072 a build
   keeps none. A build whose options ask for a copy, and that keeps none, says so in a NOTICE, and why
   (too many dimensions, no AVX2, or an index without read checks or with `codes_in_pages`), and
-  `calipers_index_info` shows each index's `cache_layout` (PROVEN10 has the copy). Before kernel
+  `calipers_index_info` shows each index's `cache_layout` (CALIPR10 has the copy). Before kernel
   68cedbb an exact search with the copy could return no rows: where a query's values were near the
   end of the float range and the rows' near zero (rows of 1e-6, a query of 1e34), the bound
   overflowed (red team round 39).
@@ -2560,77 +2561,28 @@ On Postgres 18, `SELECT version FROM pg_get_loaded_modules() WHERE module_name =
 it (`LOAD 'pg_calipers'`). `tools/calipers_migrate.py` compares it with the catalog's and stops if the library is the older one. Postgres 17 tells no version: there the
 tool stops at a library from before 0.3.1, and warns if the server preloads a library whose file was replaced after the server started.
 
-0.5.0 is the first version named pg_calipers, so no earlier one updates to it.
+### To 0.6.0
 
-### From pg_proven
-
-The extension was named pg_proven up to 0.4.0. Postgres cannot rename an extension, so pg_calipers is installed as a new one, and each index is built
-again. The table's rows and pgvector's columns stay as they are. Install the package on every server, standbys first.
-
-**1. Change the names.** `proven` becomes `calipers` in all of them: `USING proven`, the settings (`proven.recall` is now `calipers.recall`), the
-functions and views (`proven_calibrate` is now `calipers_calibrate`), and `pg_proven` in `shared_preload_libraries`. The options of an index and pgvector's
-operators keep their names. Look in `postgresql.conf`, in the application, in functions that set a setting, and in what this query finds:
+0.6.0 marks its index pages and cache files with new names, and there is no update script from an earlier version. The table's rows and pgvector's columns stay as they
+are. Install the package on every server, restart those that preload it, then in each database:
 
 ```sql
-SELECT coalesce((SELECT datname FROM pg_database WHERE oid = setdatabase), 'all') AS database, setrole::regrole AS role, setconfig FROM pg_db_role_setting WHERE setconfig::text LIKE '%proven.%';
-```
-
-Do not leave one behind: once pg_proven is gone, Postgres accepts `SET proven.recall = 0.95` with no error, and it does nothing.
-
-**2. Build the indexes again**, in one of two ways.
-
-*With no time without an index.* Both extensions run beside each other, pg_calipers in a schema of its own, because a few of their types and operators have
-the same names. You need disk for both indexes and their caches.
-
-```sql
--- shared_preload_libraries = 'pg_proven, pg_calipers', then restart
-CREATE SCHEMA calipers;
-CREATE EXTENSION pg_calipers SCHEMA calipers;
-CREATE INDEX CONCURRENTLY docs_embedding_new ON docs USING calipers (embedding calipers.halfvec_cosine_ops, tenant);
--- compare them in one session: this hides the old index from the planner
-SET proven.hide_indexes = 'docs_embedding';
--- then, with every index built again
-DROP INDEX CONCURRENTLY docs_embedding;
-ALTER INDEX docs_embedding_new RENAME TO docs_embedding;
-DROP EXTENSION pg_proven;
--- shared_preload_libraries = 'pg_calipers', then restart
-```
-
-The extension stays in that schema. Searches with pgvector's operators do not need it. Calls of the `calipers_` functions, `vquery`, `==>` and the operators on sets
-of vectors do: add `calipers` to the `search_path`, or write the schema before the name.
-
-*With a time without an index.* Until each new index is built, searches read the table, and give the same exact rows more slowly.
-
-```sql
-DROP EXTENSION pg_proven CASCADE;   -- drops its indexes too: note their definitions first (pg_indexes)
--- shared_preload_libraries = 'pg_calipers', then restart
+DROP EXTENSION pg_calipers CASCADE;   -- drops its indexes too: note their definitions first (pg_indexes)
 CREATE EXTENSION pg_calipers;
 CREATE INDEX docs_embedding ON docs USING calipers (embedding halfvec_cosine_ops, tenant);
 ```
 
-**3. Afterwards**, run `calipers_calibrate` again where you had calibrated an index, and delete the folder `pg_proven` in the data directory (and in `proven.cache_dir`, if you had set it).
-
-`lab/vec/from_proven.py` in open-search-bench runs both ways, the first one under a writer, and compares the exact searches with a sequential scan at each step.
+Until an index is built again, searches read the table: the same exact rows, more slowly. An index of 0.5.0 that is left as it was gives no wrong rows: each search
+of its table by distance, and each insert into it, stops with an ERROR that says to `REINDEX` it, and `REINDEX` makes it sound. Other reads of the table work. `tests/once.py` V14 does both. From 0.4.0 or earlier, when the extension was named
+pg_proven, do the same with `DROP EXTENSION pg_proven CASCADE`, and write `calipers` for `proven` in the settings, the functions and `USING`.
 
 ### Going back to an earlier build
 
-Between two builds of one cache layout, an index is read both ways, and a rollback needs no step. (`cache_layout` in `calipers_index_info`
-tells an index's layout. The marks, PROVEN08 to PROVEN10, are from the old name.) Two tests in open-search-bench ran this when the extension was pg_proven:
+Between two builds of one format, an index is read both ways, and a rollback needs no step. (`cache_layout` in `calipers_index_info`
+tells an index's layout, CALIPR08 to CALIPR10.) To go back from 0.6.0 to 0.5.0, build the indexes again.
 
-- `lab/vec/compat.py` (JOURNAL P82) ran one cluster under two builds, 46 commits apart: the older built indexes, the newer read
-  them and built more, the older read all of them again, then `pg_upgrade --link` took the cluster to the newer. Formats 4 and 5, `vector`
-  and `halfvec`: in every phase each index's exact searches matched a sequential scan, before and after inserts and a fold, with no
-  REINDEX and no crash. `pg_upgrade` does not carry the cache files: a format 4 index makes its file from its pages at its first
-  search, and a format 5 index is left out of plans (the table answers) until a background worker makes its file from the table.
-- `lab/vec/rollback.py` (JOURNAL P102) ran one cluster under a build, an earlier one, the first again, one 36 commits earlier and the
-  first again, 30 s under each, while a writer inserted, updated and deleted rows of two 50,000-row tables of Cohere 1M. Each swap was a
-  fast stop and a start (0.42 to 0.52 s). Under every build, each table's exact searches, with and without a filter, matched a
-  sequential scan, no search was planned without the index, and the server did not crash. Of the writer's 148,138 writes, 17 failed,
-  all with connection errors while the server stopped or started.
-
-A build that does not know an index's layout stops each search of that index with an ERROR ("not a calipers segment, or one from another
-format version"), and each insert into its table. The server does not crash and gives no wrong rows. So when a release brings a new layout,
-upgrade the standbys before the primary. Its notes will name the steps for the way back.
+A build that does not know an index's format stops each search by distance of its table with an ERROR, and each insert into its table. The server does not crash and gives no
+wrong rows. A release before 1.0 may change the format again; its notes will say so.
 
 A library does not change the catalog. The SQL functions of an install are those of the version it was created or updated to. So each
 release that adds SQL objects gets a new version and an update script. After a rollback to a library that lacks a function of the catalog,

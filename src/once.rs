@@ -96,7 +96,7 @@ pub(crate) unsafe fn built_bmax(index: pg_sys::Relation, meta: &Meta) -> Option<
     let mut bytes = Vec::new();
     if meta.bytes >= 8 * 18 {
         // SAFETY: the built bytes, as the metapage counts them.
-        unsafe { read_run(index, meta.seg_start(), 0, 8 * 18, &mut bytes) };
+        unsafe { read_run(index, meta.seg_start, 0, 8 * 18, &mut bytes) };
     }
     let word = |i: usize| bytes.get(8 * i..8 * i + 8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
     let b = (word(1) == Some(meta.rows as u64)).then(|| word(17).map(f64::from_bits)).flatten().filter(|b| b.is_finite() && *b > 0.0);
@@ -112,7 +112,7 @@ pub(crate) unsafe fn model(index: pg_sys::Relation, meta: &Meta) -> Rc<OwnedMode
     }
     let mut bytes = Vec::new();
     // SAFETY: the built bytes, as the metapage counts them.
-    unsafe { read_run(index, meta.seg_start(), 0, meta.model_bytes as usize, &mut bytes) };
+    unsafe { read_run(index, meta.seg_start, 0, meta.model_bytes as usize, &mut bytes) };
     let mut words = vec![0u64; bytes.len().div_ceil(8)];
     // SAFETY: the words hold at least the bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
@@ -158,7 +158,7 @@ pub(crate) unsafe fn built_rows(index: pg_sys::Relation, meta: &Meta) -> (Vec<u6
     let (at, n) = (meta.model_bytes as usize, meta.rows as usize);
     let mut bytes = Vec::new();
     // SAFETY: the built bytes, as the metapage counts them.
-    unsafe { read_run(index, meta.seg_start(), at, at + 16 * n, &mut bytes) };
+    unsafe { read_run(index, meta.seg_start, at, at + 16 * n, &mut bytes) };
     // (an ERROR where memory runs out, not an abort of the process: round 27, A1)
     let (mut ids, mut hashes) = (crate::am::with_room(n, "the built rows' ids"), crate::am::with_room(n, "the built rows' hashes"));
     let mut words = bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
@@ -172,7 +172,7 @@ pub(crate) unsafe fn built_ids(index: pg_sys::Relation, meta: &Meta) -> Vec<u64>
     let (at, n) = (meta.model_bytes as usize, meta.rows as usize);
     let mut bytes = Vec::new();
     // SAFETY: the built bytes, as the metapage counts them.
-    unsafe { read_run(index, meta.seg_start(), at, at + 8 * n, &mut bytes) };
+    unsafe { read_run(index, meta.seg_start, at, at + 8 * n, &mut bytes) };
     let mut ids = crate::am::with_room(n, "the built rows' ids");
     ids.extend(bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
     ids
@@ -200,7 +200,7 @@ pub(crate) unsafe fn built_columns(index: pg_sys::Relation, meta: &Meta) -> Vec<
     let at = meta.model_bytes as usize + 16 * meta.rows as usize;
     let mut out = Vec::new();
     // SAFETY: as above.
-    unsafe { read_run(index, meta.seg_start(), at, meta.bytes as usize, &mut out) };
+    unsafe { read_run(index, meta.seg_start, at, meta.bytes as usize, &mut out) };
     out
 }
 
@@ -367,7 +367,7 @@ fn open_readable(path: &Path) -> Option<File> {
     (file.read_exact_at(&mut head, 0).is_ok() && calipers::ids_at(&head).is_ok()).then_some(file)
 }
 
-/// The layout of the cache file this node has for the index (PROVEN09, or PROVEN10 with the int16
+/// The layout of the cache file this node has for the index (CALIPR09, or CALIPR10 with the int16
 /// copy of its basis, ...), by its first 8 bytes: the file `meta` names, or the newest of its build in
 /// the fold history. `None` where the node has no such file.
 pub(crate) fn layout(index: pg_sys::Relation, meta: &Meta) -> Option<String> {

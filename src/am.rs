@@ -1976,20 +1976,18 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn calipers::Rows, mapped: usiz
     // SAFETY: as above.
     o.levels = levels_for(rows.dim(), unsafe { options(index).coded_dims }.max(0) as usize);
     // WITH (four_bit_levels = true): 4-bit codes for the last block of coordinates, in format 5
-    // (on Cohere's 768 dimensions, a row of 512 bytes against 608); format 4 keeps 0.2.0's
-    // layout, byte for byte, which 0.2.0 can read.
+    // (on Cohere's 768 dimensions, a row of 512 bytes against 608); format 4 keeps
+    // every level at int8.
     // SAFETY: as above.
     let opts = unsafe { options(index) };
     o.four_bit_tail = opts.four_bit_levels && !opts.codes_in_pages;
     // WITH (sketch_dims = n): the sketch's bits (0: the kernel's choice)
     o.sketch = (opts.sketch_dims > 0).then_some(opts.sketch_dims as usize);
-    // WITH (read_checks = false): no checksums for searches to check (PROVEN08; builds on kernels
-    // before 762872f wrote PROVEN06, which this build still reads). Folds, and a cache made again
+    // WITH (read_checks = false): no checksums for searches to check (CALIPR08). Folds, and a cache made again
     // from the table, keep the build's kind.
     o.checks = opts.read_checks;
-    // The basis's int16 copy too, with its proved bound, but WITH (int16_basis = false) (PROVEN10; only
-    // with read checks, which cover it), in format 5; format 4 keeps its layout. Every release since
-    // 0.3.0 reads it; builds before that cannot (README, Upgrading). Not where this machine has no
+    // The basis's int16 copy too, with its proved bound, but WITH (int16_basis = false) (CALIPR10; only
+    // with read checks, which cover it), in format 5; format 4 has none. Not where this machine has no
     // kernel that reads the copy.
     // Folds, and a cache made again from the table, keep the build's choice.
     o.short_basis = opts.int16_basis && !opts.codes_in_pages && calipers::rotates_short();
@@ -2012,15 +2010,12 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn calipers::Rows, mapped: usiz
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (o.metric, o.cancel) = (metric, Some(stop.clone()));
     let words = n.div_ceil(64);
-    // With read checks (PROVEN09, or PROVEN07 from kernels before 762872f), the filter columns' sums
+    // With read checks (CALIPR09), the filter columns' sums
     // follow them (`store::ColumnSum`). The kernel keeps read checks where rows lie in records, as
     // every build here asks, but not in a segment without sketches (WITH (sketch_dims) under 16):
     // room for them is made where the build asks for checks, and given back once the segment's
     // magic says it has none.
-    // (calipers.inject_fault = 'build_without_column_sums': none, as the builds before them wrote, for
-    // the test of their refusal)
-    let old_layout = crate::fault("build_without_column_sums");
-    let mut sums_len = if old_layout { 0 } else { store::column_sums_len(o.checks, filter_columns) };
+    let mut sums_len = store::column_sums_len(o.checks, filter_columns);
     let places_ids: Vec<u64> = (0..n as u64).collect();
     let mut segment_bytes = 0;
     if progress {
@@ -2169,7 +2164,7 @@ fn make_segment(index: pg_sys::Relation, rows: &dyn calipers::Rows, mapped: usiz
         }
     }
     // (a reader finds the columns from the end by the segment's magic: it must agree with the room made)
-    if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) && !old_layout {
+    if filter_columns > 0 && store::sums_columns(seg_part) != (sums_len > 0) {
         error!("calipers: the segment's read checks are not those the build asked for");
     }
     if sums_len > 0 {
@@ -2353,7 +2348,7 @@ unsafe extern "C-unwind" fn ambuild(heap: pg_sys::Relation, index: pg_sys::Relat
             let cache_bytes = m.map.len() as u64;
             let opts = options(index);
             // (said to who asked for the copy, not where it is only the default)
-            if opts.int16_basis && &m.map[..8] != b"PROVEN10" && option_given(index, c"int16_basis") {
+            if opts.int16_basis && &m.map[..8] != b"CALIPR10" && option_given(index, c"int16_basis") {
                 let why = if opts.codes_in_pages {
                     "codes_in_pages is on"
                 } else if !opts.read_checks {
@@ -4135,7 +4130,7 @@ struct Options {
     /// Leading rotated coordinates a row keeps int8 codes for; 0 for the kernel's choice (as many
     /// as leave at most 0.6% of the rows' variance past them).
     coded_dims: i32,
-    /// Keep the segment's codes in the index's pages too (format 4, as 0.2.0 does), so that a node
+    /// Keep the segment's codes in the index's pages too (format 4), so that a node
     /// without the cache makes it from the pages rather than the table.
     codes_in_pages: bool,
     /// Keep the last block of coordinates at 4-bit codes (format 5 only; off by default): a smaller
@@ -4149,10 +4144,10 @@ struct Options {
     /// The k `calipers_recalibrate` measures for.
     calibrate_k: i32,
     /// Checksums of each unit of the cache a search reads, checked at each read (the kernel's
-    /// `BuildOptions::checks`, PROVEN09); off for a segment without them (PROVEN08).
+    /// `BuildOptions::checks`, CALIPR09); off for a segment without them (CALIPR08).
     read_checks: bool,
     /// Keep an int16 copy of the basis in the cache, with a proved bound on its error (the kernel's
-    /// `BuildOptions::short_basis`, PROVEN10; format 5 with read checks only).
+    /// `BuildOptions::short_basis`, CALIPR10; format 5 with read checks only).
     int16_basis: bool,
 }
 
@@ -7235,7 +7230,7 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
         // measured: see `search`); else (the default, and whenever no measured count reached the
         // target) every list.
         let target = crate::RECALL.get() as f32;
-        let table = if meta.calibrated[0].0 > 0 { meta.calibrated } else { for_limit(&meta.recall, &meta.recall100_now(), st.limit) };
+        let table = if meta.calibrated[0].0 > 0 { meta.calibrated } else { for_limit(&meta.recall, &meta.recall100, st.limit) };
         (st.probes, st.measured) = match crate::PROBES.get() {
             0 if target < 1.0 => (lists_for(&table, target), true),
             p => (p.max(0) as usize, false),
@@ -8427,7 +8422,7 @@ fn calipers_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i
 /// random: for each number of lists searched, the share of the true 10 nearest kept rows found.
 /// Under quals, `calipers.recall` searches as many more lists as this needed more than
 /// `calipers_recall` to reach its target. No rows where the build measured nothing (fewer than
-/// 10,000 rows, or an index built before 0.3.0 measured this).
+/// 10,000 rows).
 #[pg_extern(stable, parallel_safe)]
 fn calipers_filtered_recall(index: pg_sys::Oid) -> TableIterator<'static, (name!(lists, i32), name!(recall, f32))> {
     // SAFETY: one of our indexes, open.
@@ -9131,13 +9126,13 @@ $$;
     requires = [calipers_check_cache]
 );
 
-/// What the index's metapage says: its format (4: codes in pages, as 0.2.0; 5: codes in the cache
+/// What the index's metapage says: its format (4: codes in pages; 5: codes in the cache
 /// file alone), its build and fold, the rows built, the bytes written at build (and of them the
 /// model's), the delta's bytes and how many are folded, the name of the cache file it names, and
 /// how long the lists are that the build's rows and the last measured fold's rows are in
 /// (`store::Meta::build_crowd`, `fold_crowd`: 0 where not measured), and the layout of the cache
-/// file this node has for it (`once::layout`: PROVEN10 with the int16 copy of the basis, PROVEN09
-/// without it, PROVEN08 without read checks; NULL where the node has none), which its reloptions
+/// file this node has for it (`once::layout`: CALIPR10 with the int16 copy of the basis, CALIPR09
+/// without it, CALIPR08 without read checks; NULL where the node has none), which its reloptions
 /// do not say once they changed without a REINDEX. An index not built yet (see
 /// `with_index_or_unbuilt`) gives format 0 and zeros, and an oid with no index (one dropped since
 /// the caller read the catalog) no row, not an error.

@@ -33,13 +33,13 @@ cat > "$deb/DEBIAN/control" <<CONTROL
 Package: $name
 Version: $version
 Architecture: $arch
-Maintainer: pg_calipers <https://github.com/devanshuDesai/pg_proven/issues>
+Maintainer: pg_calipers <https://github.com/devanshuDesai/pg_calipers/issues>
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
 Depends: postgresql-$major, libc6 (>= $libc), libgcc-s1
 Recommends: postgresql-$major-pgvector
 Section: database
 Priority: optional
-Homepage: https://github.com/devanshuDesai/pg_proven
+Homepage: https://github.com/devanshuDesai/pg_calipers
 Description: exact nearest-neighbour index for pgvector columns
  An index access method for PostgreSQL $major. Its searches give the true nearest
  rows, or a share of them that you set, faster. It needs pgvector 0.8 or 1.0.
