@@ -1072,7 +1072,7 @@ CREATE INDEX calipers_twins_v_cos ON calipers_twins USING calipers (v vector_cos
 CREATE INDEX calipers_twins_h_ip ON calipers_twins USING calipers (h halfvec_ip_ops);
 CREATE INDEX calipers_twins_v_ip ON calipers_twins USING calipers (v vector_ip_ops);
 CREATE FUNCTION pg_temp.segment(ix text) RETURNS bytea LANGUAGE sql AS $$
-  SELECT substr(b, 1, length(b) - CASE WHEN substr(b, length(b) - 7) = 'PGPVSUM2'::bytea THEN 56 ELSE 16 END)
+  SELECT substr(b, 1, length(b) - CASE WHEN substr(b, length(b) - 7) = 'PGCASUM2'::bytea THEN 56 ELSE 16 END)
   FROM (SELECT pg_read_binary_file(d || '/' || f) AS b FROM (SELECT 'pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database()) AS d) s, pg_ls_dir(s.d) f
   WHERE f LIKE (SELECT oid FROM pg_class WHERE relname = ix) || '-%') s $$;
 CREATE FUNCTION pg_temp.twins(op text, kind text) RETURNS text LANGUAGE plpgsql AS $$
@@ -1402,10 +1402,9 @@ CREATE FUNCTION pg_temp.vec192(i int) RETURNS vector LANGUAGE sql VOLATILE AS
 CREATE TABLE calipers_four AS SELECT i AS id, pg_temp.vec192(i) AS embedding FROM generate_series(1, 6000) i;
 CREATE INDEX calipers_four_int8 ON calipers_four USING calipers (embedding vector_l2_ops, (id % 100), id);
 SELECT pg_temp.cache_size('calipers_four_int8') AS int8_size \gset
--- (4-bit last levels save about 16 bytes a row here: 0.95 of the int8 cache before PROVEN08, 0.9504
--- since, as both caches keep the first level a second time)
+-- (4-bit last levels save about 16 bytes a row here: 0.9504 of the int8 cache)
 -- (a segment's magic, and its last level's bits: the high half of that level's header word, 0 in
--- PROVEN04, whose words are widths alone; rows with sketches lie in records, PROVEN06 to PROVEN10)
+-- CALIPR04, whose words are widths alone; rows with sketches lie in records, CALIPR08 to CALIPR10)
 CREATE FUNCTION pg_temp.seg_head(ix regclass) RETURNS TABLE (magic text, last_bits int) LANGUAGE sql AS $$
   SELECT encode(substr(h, 1, 8), 'escape'), get_byte(h, (7 + get_byte(h, 48)) * 8 + 4)
   FROM (SELECT pg_read_binary_file('pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database()) || '/' || f, 0, 192) h
@@ -1415,8 +1414,8 @@ DROP INDEX calipers_four_int8;
 CREATE INDEX calipers_four_l2 ON calipers_four USING calipers (embedding vector_l2_ops, (id % 100), id) WITH (four_bit_levels = true);
 SELECT magic AS four_magic, last_bits AS four_bits FROM pg_temp.seg_head('calipers_four_l2') \gset
 ANALYZE calipers_four;
-SELECT pg_temp.check(:'int8_magic' IN ('PROVEN04', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09', 'PROVEN10') AND :int8_bits IN (0, 8)
-                     AND :'four_magic' IN ('PROVEN05', 'PROVEN06', 'PROVEN07', 'PROVEN08', 'PROVEN09', 'PROVEN10') AND :four_bits = 4
+SELECT pg_temp.check(:'int8_magic' IN ('CALIPR04', 'CALIPR08', 'CALIPR09', 'CALIPR10') AND :int8_bits IN (0, 8)
+                     AND :'four_magic' IN ('CALIPR05', 'CALIPR08', 'CALIPR09', 'CALIPR10') AND :four_bits = 4
                      AND pg_temp.cache_size('calipers_four_l2') < 0.96 * :int8_size,
   format('four_bit_levels: a %s segment of %s bytes, its last level of %s bits, against a %s segment of %s with every level int8 (the default)',
          :'four_magic', pg_temp.cache_size('calipers_four_l2'), :four_bits, :'int8_magic', :int8_size)) AS four_bit_levels;

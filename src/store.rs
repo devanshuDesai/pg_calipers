@@ -48,19 +48,19 @@ const BLCKSZ: usize = pg_sys::BLCKSZ as usize;
 const DATA_START: usize = std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp);
 /// Bytes of data a page holds (a multiple of 8, so an 8-byte field at a multiple of 8 never straddles pages).
 pub(crate) const CAPACITY: usize = (BLCKSZ - DATA_START) / 8 * 8;
-/// Format 4 (0.2.0, and `codes_in_pages = true`): the built segment's codes are in the pages.
-const MAGIC: u64 = u64::from_le_bytes(*b"PGPROVN4");
+/// Format 4 (`codes_in_pages = true`): the built segment's codes are in the pages.
+const MAGIC: u64 = u64::from_le_bytes(*b"PGCALIP4");
 /// Format 5: the pages keep the segment's model, each built row's ctid and the keyed hash of its
 /// vector; the codes are in the cache file alone, made again from the table when it is lost.
-const MAGIC5: u64 = u64::from_le_bytes(*b"PGPROVN5");
+const MAGIC5: u64 = u64::from_le_bytes(*b"PGCALIP5");
 /// Folds the metapage of a format 5 index remembers (`Meta::history`).
 pub(crate) const HISTORY: usize = 128;
 /// Ends a cache file of a format 4 index, after its checksum (see `checksum`).
-const TRAILER: u64 = u64::from_le_bytes(*b"PGPVSUM1");
+const TRAILER: u64 = u64::from_le_bytes(*b"PGCASUM1");
 /// Bytes of a format 4 cache file after the cache: its checksum, then `TRAILER`.
 const TRAILER_LEN: usize = 16;
 /// Ends a cache file of a format 5 index, after what it is (`CacheId`) and its checksum.
-const TRAILER5: u64 = u64::from_le_bytes(*b"PGPVSUM2");
+const TRAILER5: u64 = u64::from_le_bytes(*b"PGCASUM2");
 /// Bytes of a format 5 cache file after the cache: generation, fold, nonce, rows, folded, the
 /// checksum (of the cache and those five), then `TRAILER5`.
 const TRAILER5_LEN: usize = 56;
@@ -106,13 +106,13 @@ pub(crate) struct Meta {
     /// Measured at build: (lists searched, share of the true 10 nearest found), fewest lists first;
     /// unused entries are (0, 0).
     pub(crate) recall: [(u32, f32); 16],
-    /// First block of the built bytes: 1 (0 in a metapage written before this field), unless the
+    /// First block of the built bytes: 1, unless the
     /// index was built empty and given a segment later (`adopt`), after the delta it was made from.
-    seg_start: u32,
+    pub(crate) seg_start: u32,
     /// Under inner product, M: no indexed row is longer, and each is indexed as (x, sqrt(M^2 - |x|^2)).
     pub(crate) norm_bound: f64,
     /// Drawn at random by each fold that writes a cache, and part of that cache's name (0, and not
-    /// in the name, before the first fold and in a metapage written before this field). A fold
+    /// in the name, before the first fold). A fold
     /// that writes its file but not the metapage (a crash that loses its WAL record, an ERROR
     /// between the two) is done again later, maybe from other rows, under the same fold number; so
     /// is one on a timeline that a rewind or a restore of a backup leaves. Its file, which no
@@ -130,8 +130,7 @@ pub(crate) struct Meta {
     pub(crate) history: [[u64; 3]; HISTORY],
     /// Measured at build with `recall`, under a filter that keeps one row in `FILTERED_KEEP`
     /// (picked at random): at each of its list counts, the share of the true 10 nearest kept rows
-    /// found. All zeros where nothing was measured (too few rows, sets, a metapage written before
-    /// this field).
+    /// found. All zeros where nothing was measured (too few rows, sets).
     pub(crate) filtered: [f32; 16],
     /// Measured by `calipers_calibrate` on queries it was given, as `recall` is on the index's own
     /// rows; `calipers.recall` reads this table where it has one. All zeros where none was measured,
@@ -141,16 +140,16 @@ pub(crate) struct Meta {
     pub(crate) calibrated_queries: u32,
     /// The k of the true k nearest `calibrated` counts the share of (0 where none was measured).
     pub(crate) calibrated_k: u32,
-    /// The rows the cache holds: the build's, then each fold's that writes a cache (0 in a
-    /// metapage written before this field, and after a fold with no cache on its node).
+    /// The rows the cache holds: the build's, then each fold's that writes a cache (0
+    /// after a fold with no cache on its node).
     pub(crate) cached_rows: u64,
     /// Rows vacuum removed since the build: built rows and delta records, each of which keeps its
-    /// room in the pages until the index is built again. Each fold that removes rows adds them (0
-    /// in a metapage written before this field; format 5 only).
+    /// room in the pages until the index is built again. Each fold that removes rows adds them
+    /// (format 5 only).
     pub(crate) removed_since_build: u64,
     /// How long the build's lists are, for its rows: the mean, over the rows, of the length of
     /// the list a row is in (`crowd`). A search reads lists of about this length near a query like
-    /// the rows. 0 in a metapage written before this field, and for an index built empty.
+    /// the rows. 0 for an index built empty.
     pub(crate) build_crowd: f32,
     /// The same at the last fold that added at least `CROWD_ROWS` rows and a thirty-second of the
     /// cache's rows (a fold the inserts start adds a sixteenth), for those rows alone: the mean
@@ -160,20 +159,9 @@ pub(crate) struct Meta {
     pub(crate) fold_crowd: f32,
     /// Measured at build with `recall`, at its list counts: the share of the true 100 nearest
     /// found, by which `calipers.recall` sizes a search under a LIMIT past 10 (`am::for_limit`). All
-    /// zeros where nothing was measured (fewer than 1,000 rows, sets, a metapage written before
-    /// this field: the top 10's table then serves every LIMIT, as it did before).
+    /// zeros where nothing was measured (fewer than 1,000 rows, sets: the top 10's table then serves
+    /// every LIMIT).
     pub(crate) recall100: [f32; 16],
-    /// The build `generation` that measured `recall100`. An earlier build that writes the
-    /// metapage in place leaves the bytes past its own fields as they were, so after its rebuild
-    /// they may hold the table of other lists, which is then not read (`recall100_now`).
-    pub(crate) recall100_of: u64,
-}
-
-impl Meta {
-    /// `recall100` where this build measured it; else all zeros (not measured).
-    pub(crate) fn recall100_now(&self) -> [f32; 16] {
-        if self.recall100_of == self.generation { self.recall100 } else { [0.0; 16] }
-    }
 }
 
 /// The fewest rows a fold adds for `Meta::fold_crowd` to measure them.
@@ -205,10 +193,6 @@ const META4: usize = std::mem::offset_of!(Meta, model_bytes);
 
 /// Marks the fold of a view's metapage (`Meta::overlay`): no metapage counts that many folds.
 const OVERLAY_FOLD: u64 = 1 << 62;
-
-/// A metapage written before the fields from `seg_start` on existed is shorter: they read as zeros.
-/// (So do those of a later field in a metapage written before it: whatever the page holds is read.)
-const OLD_META: usize = std::mem::offset_of!(Meta, seg_start);
 
 impl Meta {
     /// Is this a format 5 index (the codes in the cache file alone)?
@@ -270,19 +254,12 @@ impl Meta {
         self.filter_columns as usize
     }
     /// Whether the build wrote its filter columns' sums after them (`ColumnSum`), as the length of
-    /// the built bytes in the pages says: they end with the columns, then the sums if it wrote them.
-    /// A build writes them where its segment keeps read checks (PROVEN09, or PROVEN07 on kernels
-/// before 762872f); a build of pg_calipers
-    /// from the read checks to the sums (798c198 to 9ed966d, never released) wrote PROVEN07 without
-    /// them, and every cache made from such an index has none either (`column_sums`).
+    /// the built bytes in the pages says: they end with the columns, then the sums if it wrote them,
+    /// which it does where its segment keeps read checks.
     pub(crate) fn built_column_sums(&self) -> bool {
         let (c, n) = (self.filter_columns(), self.rows as usize);
         let before = if self.v5() { self.model_bytes as usize + 16 * n } else { self.segment_bytes as usize };
         c > 0 && n > 0 && (self.bytes as usize).checked_sub(before) == Some(c * 8 * (n + n.div_ceil(64)) + column_sums_len(true, c))
-    }
-    /// The first block of the built bytes.
-    fn seg_start(&self) -> pg_sys::BlockNumber {
-        self.seg_start.max(1)
     }
     /// Bytes of one delta record: ctid, a NULL bit per filter column, the filter values, then the
     /// row, padded to 8. The row is its vector (`levels` 0), or as the segment encoded it: its list,
@@ -382,31 +359,15 @@ fn extra_of(meta: &Meta, seg: &Segment, records: &[u8]) -> Extra {
     })
 }
 
-/// Whether a segment that starts with `head` keeps read checks (PROVEN07, or PROVEN09 since the
-/// first level has a section of its own again), by its first 8 bytes (`calipers::checks_at`).
-/// A cache of such a segment keeps its filter columns' sums after them if its build wrote them
-/// (`column_sums`). Builds on kernels before 762872f refuse PROVEN08 and PROVEN09 segments.
-/// Builds before 798c198 refuse a PROVEN07 segment; builds from 798c198 to 9ed966d
-/// (never released) read one, but must not read caches of this build, whose filter columns they
-/// would find 256 bytes a column late.
+/// Whether a segment that starts with `head` keeps read checks, by its first 8 bytes
+/// (`calipers::checks_at`). Then the build wrote its filter columns' sums after them, and so does
+/// every cache made from the index. Every reader and writer of a cache decides by this.
 pub(crate) fn sums_columns(head: &[u8]) -> bool {
     calipers::checks_at(head)
 }
 
-/// Whether a cache of the index `meta` describes, whose segment starts with `head`, keeps its
-/// filter columns' sums after them: its segment keeps read checks (`sums_columns`) and the index's
-/// build wrote the sums (`Meta::built_column_sums`, which every cache made from it follows: a fold
-/// writes them where its source has them, a cache made from the pages or the table copies the
-/// columns the build wrote, sums and all). Every reader and writer of a cache decides by this. One
-/// without them has the layout builds before the sums wrote, byte for byte: a PROVEN06 or PROVEN08
-/// cache (`read_checks = false`), or a PROVEN07 one of a build from 798c198 to 9ed966d, whose filter
-/// columns are then read unchecked, as a PROVEN06 cache's are (the kernel still checks the rest).
-pub(crate) fn column_sums(meta: &Meta, head: &[u8]) -> bool {
-    sums_columns(head) && meta.built_column_sums()
-}
-
 /// Bytes of the filter columns' sums at the end of a cache of `columns` filter columns: for each,
-/// the sum of its values, then of its NULL bits; none unless the cache keeps them (`column_sums`).
+/// the sum of its values, then of its NULL bits; none unless the cache keeps them (`sums_columns`).
 pub(crate) fn column_sums_len(sums: bool, columns: usize) -> usize {
     if sums { columns * 2 * std::mem::size_of::<ColumnSum>() } else { 0 }
 }
@@ -444,7 +405,7 @@ impl ColumnSum {
     /// its values) in a cache of `rows` rows: each lane of `s` starts from an odd number drawn from
     /// the three (splitmix64), `t` from 0.
     pub(crate) fn seeded(column: usize, nulls: bool, rows: usize) -> ColumnSum {
-        let mut x = 0x5052_4f56_454e_3037u64 ^ (rows as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (2 * column as u64 + nulls as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let mut x = 0x4341_4c49_5052_3037u64 ^ (rows as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (2 * column as u64 + nulls as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
         let mut sum = ColumnSum::default();
         for lane in &mut sum.s {
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1001,9 +962,9 @@ const RUN_ROWS: usize = 64;
 /// The most rows in a block of unfolded rows (`blocks`): `RUN_ROWS` times a power of two.
 const BLOCK_MAX: usize = 65_536;
 /// Starts a file of a block of delta records, laid out (`write_run`).
-const RUN_MAGIC: u64 = u64::from_le_bytes(*b"PGPRUN03");
+const RUN_MAGIC: u64 = u64::from_le_bytes(*b"PGCRUN03");
 /// Ends one, after the checksum of all before it.
-const RUN_TRAILER: u64 = u64::from_le_bytes(*b"PGPRSUM1");
+const RUN_TRAILER: u64 = u64::from_le_bytes(*b"PGCRSUM1");
 /// Bytes of its header: the magic, its first and end records (counted from the start of the
 /// delta), the bytes of each record's head, whether a record says its row was removed, where the
 /// layout starts and its length, the build's generation, the checksum of those words, the heads
@@ -1413,7 +1374,7 @@ impl Drop for Locked {
 unsafe fn meta_of(page: *const u8) -> Meta {
     // SAFETY: a page of one of our indexes.
     let data = unsafe { page_data(page) };
-    if data.len() < OLD_META {
+    if data.len() < META4 {
         error!("calipers: the index's metapage is damaged");
     }
     let mut bytes = [0u8; size_of::<Meta>()];
@@ -1500,7 +1461,6 @@ pub(crate) unsafe fn write_new(index: pg_sys::Relation, fork: pg_sys::ForkNumber
             build_crowd: crowd,
             fold_crowd: 0.0,
             recall100,
-            recall100_of: generation,
         };
         let state = pg_sys::smgr_bulk_start_rel(index, fork);
         let put = |block: usize, data: &[u8]| {
@@ -2322,7 +2282,7 @@ fn mask_path(root: &Path, index: pg_sys::Relation, generation: u64, fold: u64, n
 }
 
 /// A mask file ends with this, after its trailer's other words.
-const MASK_MAGIC: u64 = 0x4b53_414d_4e56_5250;
+const MASK_MAGIC: u64 = u64::from_le_bytes(*b"PGCAMASK");
 /// generation, fold, nonce, the file's fold, nonce and rows, the rows kept, the file's checksum
 /// (`Mapped::sum`), checksum, magic.
 const MASK_TRAILER: usize = 10 * 8;
@@ -3453,7 +3413,7 @@ fn map_cache(path: &Path, meta: &Meta, file: &File, check: Check, private: bool)
     // The columns end the cache, after the segment: found from the end, by their size and (a cache
     // whose segment keeps read checks, as its first 8 bytes say, of a build that wrote the sums)
     // the size of their sums after them.
-    let (columns, n, sums) = (meta.filter_columns(), seg.rows(), column_sums(meta, bytes));
+    let (columns, n, sums) = (meta.filter_columns(), seg.rows(), sums_columns(bytes));
     let words = n.div_ceil(64);
     // (a damaged metapage may say anything: an index has fewer columns than INDEX_MAX_KEYS, and
     // every size is checked for overflow before it is compared with the file's)
@@ -3616,7 +3576,7 @@ fn check_path(path: &Path, want: &CacheId, pace: &mut dyn FnMut(u64)) -> Option<
 /// Tells the system that the sections a search reads a row at a time (each level past the first, and
 /// the ids: `Segment::read_by_row`; where rows have sketches, the rows' records, which hold every
 /// level of a row side by side; a segment that also keeps each row's first level in sections of
-/// its own, PROVEN08 and PROVEN09, sweeps those list by list and does not name them) are read at
+/// its own, CALIPR08 and CALIPR09, sweeps those list by list and does not name them) are read at
 /// random. When such a page is not in memory, the fault
 /// then reads that page alone, not a read-ahead window of neighbouring rows the search does not
 /// need; a window costs disk time on every query and pushes the probed lists' first levels and
@@ -3685,7 +3645,7 @@ impl Mapped {
         }
     }
 
-    /// Where the cache keeps the basis's int16 copy (PROVEN10, the index option `int16_basis`), locks
+    /// Where the cache keeps the basis's int16 copy (CALIPR10, the index option `int16_basis`), locks
     /// its pages as `lock_basis` does the basis's and has the kernel check it once
     /// (`Segment::trust_short_basis`); whether searches may read it. Where the lock or the check
     /// fails they use the basis, and this map does not try again. A copy that fails its check is
@@ -4119,7 +4079,7 @@ unsafe fn write_built(index: pg_sys::Relation, meta: &Meta, to: &Path) -> io::Re
     for from in (0..meta.bytes as usize).step_by(64 * CAPACITY) {
         chunk.clear();
         // SAFETY: the built pages, in order.
-        unsafe { read_run(index, meta.seg_start(), from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
+        unsafe { read_run(index, meta.seg_start, from, (from + 64 * CAPACITY).min(meta.bytes as usize), &mut chunk) };
         w.write_all(&chunk)?;
         pgrx::check_for_interrupts();
     }
@@ -4192,7 +4152,7 @@ fn write_fold(meta: &Meta, from: &Mapped, keep: Option<&[u64]>, records: &[u8], 
     let (seg_bytes, words) = (fold.len().next_multiple_of(8), n.div_ceil(64));
     // (the fold keeps its source's read checks, and so the sums of its columns, where the build
     // wrote them: `column_sums`)
-    let sums = column_sums(meta, from.bytes);
+    let sums = sums_columns(from.bytes);
     let len = seg_bytes + columns * 8 * (n + words) + column_sums_len(sums, columns);
     let id = id.map(|i| CacheId { rows: n as u64, ..i });
     // A fold writes the whole cache (7 GB at 10M rows): it answers a cancel or a termination every
@@ -4269,14 +4229,14 @@ pub(crate) unsafe fn fold(index: pg_sys::Relation, mut gone: Option<&mut dyn FnM
                 (meta.model_bytes as usize, meta.rows as usize)
             } else {
                 let mut head = Vec::new();
-                read_run(index, meta.seg_start(), 0, calipers::HEAD_BYTES, &mut head);
+                read_run(index, meta.seg_start, 0, calipers::HEAD_BYTES, &mut head);
                 calipers::ids_at(&head).unwrap_or_else(|e| error!("calipers: {e} (REINDEX it)"))
             };
             let (mut bits, mut ids) = (Vec::new(), Vec::new());
             read_run(index, meta.dead_start, 0, n.div_ceil(8), &mut bits);
             for (page, first) in (0..n).step_by(8 * CAPACITY).enumerate() {
                 ids.clear();
-                read_run(index, meta.seg_start(), at + 8 * first, at + 8 * (first + 8 * CAPACITY).min(n), &mut ids);
+                read_run(index, meta.seg_start, at + 8 * first, at + 8 * (first + 8 * CAPACITY).min(n), &mut ids);
                 let newly: Vec<usize> = (0..ids.len() / 8).filter(|&i| bits[(first + i) / 8] >> ((first + i) % 8) & 1 == 0 && dead(word(&ids, i))).collect();
                 removed += newly.len();
                 if !newly.is_empty() {
@@ -4621,7 +4581,6 @@ pub(crate) unsafe fn adopt(index: pg_sys::Relation, meta: &Meta, made: &Made, mu
             recall: made.recall,
             filtered: made.filtered,
             recall100: made.recall100,
-            recall100_of: made.generation,
             seg_start,
             norm_bound: made.norm_bound,
             fold_nonce: 0,

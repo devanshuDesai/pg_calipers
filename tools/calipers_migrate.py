@@ -1153,18 +1153,14 @@ class InPlace:
     def library(self, server):
         """Stops where the server runs an older pg_calipers than its catalog or this tool needs. A server that loads the library at its start (shared_preload_libraries)
         goes on with that one after the file is replaced, and so does each session that connects later; ALTER EXTENSION changes the catalog alone."""
-        at, runs = f"{server.info.host}:{server.info.port}", None
+        at = f"{server.info.host}:{server.info.port}"
         restart = "Restart the server if pg_calipers is in its shared_preload_libraries; if not, connect again"
-        if not server.execute("SELECT count(*) FROM pg_settings WHERE name = 'calipers.hide_indexes'").fetchone()[0]:
-            stop(f"the server at {at} runs a pg_calipers library from before 0.3.1, which has no calipers.hide_indexes, whatever version its catalog shows. Install the new library. {restart}")
+        runs = server.execute("SELECT setting FROM pg_settings WHERE name = 'calipers.version'").fetchone()
+        if not runs:
+            stop(f"the server at {at} runs a pg_calipers library from before 0.6.0, which has no calipers.version, whatever version its catalog shows. Install the new library. {restart}")
         catalog = server.execute("SELECT extversion FROM pg_extension WHERE extname = 'pg_calipers'").fetchone()
-        if server.info.server_version >= 180000:
-            runs = server.execute("SELECT version FROM pg_get_loaded_modules() WHERE module_name = 'pg_calipers'").fetchone()
-        elif server.execute("""SELECT coalesce((pg_stat_file((SELECT setting FROM pg_config WHERE name = 'PKGLIBDIR') || '/pg_calipers.so', true)).change > pg_postmaster_start_time(), false)
-                AND current_setting('shared_preload_libraries') ~ '\\mpg_calipers\\M'""").fetchone()[0]:  # (17 does not tell a library's version)
-            print(f"note: the pg_calipers library at {at} was replaced after the server started, and the server loads it at its start: it goes on with the one from before until it restarts")
-        number = lambda v: [int(x) for x in re.findall("[0-9]+", v[0] or "")] if v else []
-        if number(runs) and number(catalog) and number(runs) < number(catalog):
+        number = lambda v: [int(x) for x in re.findall("[0-9]+", v[0])]
+        if catalog and number(runs) < number(catalog):
             stop(f"the server at {at} runs the library of pg_calipers {runs[0]}, and its catalog is at {catalog[0]}. Install the library of {catalog[0]}. {restart}")
 
     def indexes(self):
