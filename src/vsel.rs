@@ -14,6 +14,7 @@ use pgrx::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 /// The guess where nothing is known: what `contsel` gives.
 const UNKNOWN: f64 = 0.001;
@@ -24,6 +25,7 @@ const FIRST: usize = 2048;
 const NEXT: usize = 16_384;
 const STRIDE: usize = 100;
 const FEW: usize = 8;
+const WARM: Duration = Duration::from_millis(5);
 /// The most names a query may have to be asked of a sample; past `SHARED` they share one sample's work.
 const NAMES: usize = 256;
 const SHARED: usize = 8;
@@ -92,6 +94,9 @@ unsafe fn share(root: *mut pg_sys::PlannerInfo, operator: pg_sys::Oid, var: &pg_
 unsafe fn asked_of(index: pg_sys::Relation, operator: pg_sys::Oid, query: pg_sys::Datum, sets: bool, rows: f64) -> Option<f64> {
     // SAFETY: an open index of ours, and a datum of the operator's right type.
     unsafe {
+        if (*(*index).rd_rel).relkind != pg_sys::RELKIND_INDEX as std::ffi::c_char {
+            return None; // (a partitioned table's index has no pages: each partition's is asked for its own rows)
+        }
         let mut meta = crate::store::read_meta(index);
         if meta.bytes == 0 {
             return None; // (an index with no segment holds its rows as vectors, in the order they came)
@@ -113,9 +118,12 @@ unsafe fn asked_of(index: pg_sys::Relation, operator: pg_sys::Oid, query: pg_sys
         // (an index of sets has an entry for each vector of a row's set)
         let each = if sets { n as f64 / rows.max(1.0) } else { 1.0 };
         let sample = |want: usize| of_sample(&mapped.seg, &query, (want * SHARED / query.vectors.len().max(SHARED)).min(n), sets, each);
+        let start = Instant::now();
         let (matched, mut share) = sample(FIRST)?;
         let next = (n / STRIDE).min(NEXT);
-        if matched < FEW && next > FIRST {
+        // (a first sample read from a cold disk takes a page's read a row: not eight times that. The rows asked
+        // are the same for every query, so the next one finds them in memory.)
+        if matched < FEW && next > FIRST && start.elapsed() < WARM {
             share = sample(next)?.1;
         }
         // (a read of damaged bytes: the scan that meets them says so and makes the cache again)

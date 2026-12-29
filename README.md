@@ -2265,6 +2265,10 @@ result is the same as before. Rows at an equal distance can come in another orde
   bound is inside the radius are returned as sure, the others are checked on the heap by the
   function a sequential scan would run. So a query has one meaning, with the index or without.
   It runs as an index scan or as a bitmap that Postgres can combine with other indexes.
+  The planner asks a sample of the index's rows how many a query keeps: 2,048 of them, and,
+  where few match, one in 100 of all rows, up to 16,384. On 100,000 rows that made the first plan of a new query 0.5 to 1.7 ms
+  (0.13 ms before 0.6.1); a session keeps its last 32 answers. `vquery(text, dictionary, radius)`
+  reads the names from the dictionary once a statement, not once a row. `tests/once.py` X96, X97.
 
 - **MaxSim (multi-vector search, as ColBERT scores a document).** `doc <<=>> query` and
   `doc <<->> query` take a set of vectors on each side (`vector[]` or `halfvec[]`). They give the
@@ -2538,8 +2542,12 @@ output folder).
   has a margin of a quarter; data whose elements are grouped more tightly than in the test (groups
   of 6 tags, where the estimate was up to a tenth low) can need more, and an approximate search can
   then miss its recall target. An exact search (`calipers.recall = 1`) is not affected.
-- For `==>`: a selectivity estimate (the planner assumes few rows match); narrowing an ORDER BY
-  scan to the rows that match (they are checked one by one on the heap); per-name radii.
+- For `==>`: narrowing an ORDER BY scan to the rows that match (they are checked one by one on the
+  heap); per-name radii. The planner's estimate comes from a sample of the index's rows. It takes the
+  names of a query as independent of each other, so names that mostly occur together, or never do, get
+  a wrong one. Where the index cannot be asked (the query is not a constant at planning, the node has
+  no cache of the index, the index has no segment, or row-level security holds the condition back),
+  the planner takes 1 row in 1,000.
 - A table from `calipers_calibrate` does not outlive a rebuild of the index. The automatic rebuild
   measures it again only for an index with a `calibrate_with` query; without one, and after a
   `REINDEX` you run until you call `calipers_recalibrate`, `calipers.recall` reads the build's table,
@@ -2559,6 +2567,14 @@ Replace the library first. Then have the server run it, and then update the cata
 
 `SHOW calipers.version` tells which library a session runs, once it has loaded it (`LOAD 'pg_calipers'`). A library from before 0.6.0 does not have this setting.
 `tools/calipers_migrate.py` compares it with the catalog's version and stops if the library is the older one.
+
+### From 0.6.0 to 0.6.1
+
+The index format is the same, so the indexes stay as they are. Install the package, restart the servers that preload it, and run `ALTER EXTENSION pg_calipers UPDATE`.
+
+0.6.1 corrects a fault of the planner's prices in 0.6.0 and earlier: for a search under a narrow filter (a small tenant, a few ids, a join), Postgres could choose a bitmap of
+every page of the table. The rows were right, but the search read the whole table. On 100,000 rows such searches took 12 to 829 ms, and now take 0.2 to 0.6 ms.
+A `==>` query that keeps nearly all rows now reads the table, which can be slower than the index: 660 ms against 60 to 190 ms on the same rows.
 
 ### To 0.6.0
 

@@ -614,7 +614,8 @@ unsafe fn looked_up(fcinfo: pg_sys::FunctionCallInfo, lookup: &std::ffi::CStr) -
         if !last.is_null() {
             let l = &*last;
             if l.role == role && Some(l.snapshot) == snapshot && l.dictionary == args[1].value && l.radius == args[2].value && pgrx::varlena::varlena_to_byte_slice(l.text) == pgrx::varlena::varlena_to_byte_slice(text) {
-                return l.value;
+                // (a copy, in the caller's memory: this one goes when the site is next called for something else)
+                return pg_sys::datumCopy(l.value, false, -1);
             }
             let (text, value) = (l.text, l.value);
             (*flinfo).fn_extra = std::ptr::null_mut();
@@ -638,7 +639,7 @@ unsafe fn looked_up(fcinfo: pg_sys::FunctionCallInfo, lookup: &std::ffi::CStr) -
         kept.write(Looked { dictionary: args[1].value, radius: args[2].value, text: copy(pg_sys::Datum::from(text)).cast_mut_ptr(), role, snapshot, value: copy(value) });
         pg_sys::MemoryContextSwitchTo(old);
         (*flinfo).fn_extra = kept.cast();
-        (*kept).value
+        value
     }
 }
 
