@@ -1158,7 +1158,8 @@ class Case:
                     continue
                 if role == "commit":
                     st = {"role": "recheck", "sql": "(recheck of the returned rows)", "c": "A", "j": 0}
-                    res = self.compare(spec, mode, out)
+                    if spec["form"] not in ("prep_generic", "prep_auto"):
+                        res = self.compare(spec, mode, out)
                     st = {"role": "commit", "sql": "COMMIT", "c": "A", "j": 0}
                 rows = self.q(self.A, st["sql"])
                 if role in ("explain", "oexplain"):
@@ -1176,6 +1177,11 @@ class Case:
                         raise RuntimeError("the oracle's plan uses the calipers index: " + json.dumps(plan)[:500])
                 elif role in ("index", "oracle"):
                     out[role][st["j"]] = [tuple(r) for r in rows]
+                    if role == "oracle" and spec["form"] in ("prep_generic", "prep_auto"):
+                        # (each execution of a prepared statement is judged at once: a later one may raise)
+                        j = st["j"]
+                        st = {"role": "recheck", "sql": "(recheck of the returned rows)", "c": "A", "j": j}
+                        res += self.compare(spec, mode, out, only=j)
                 elif role == "fetch":
                     out["index"].setdefault(0, []).extend(tuple(r) for r in rows)
                 elif role == "absolute":
@@ -1186,15 +1192,11 @@ class Case:
             self.safe_rollback()
             msg = f"{getattr(e, 'sqlstate', '')}: {str(e).strip()[:400]} (at {phase}: {st['sql'][:300] if st else ''})"
             if phase not in ("explain", "index", "fetch", "declare", "prepare", "absolute", "close"):
-                return [{"status": "both_error", "j": 0, "errors": [f"not the index side: {msg}"]}]
+                return res + [{"status": "both_error", "j": st["j"] if st else 0, "errors": [f"not the index side: {msg}"]}]
             oerr = self.oracle_alone(spec, mode)
             if oerr:
-                return [{"status": "both_error", "j": 0, "errors": [f"index run raised {msg}; the oracle raised too: {oerr[:300]}"]}]
-            # (the executions of a prepared statement before the one that raised: judged by a check of their own)
-            before = []
-            if spec["form"] in ("prep_generic", "prep_auto") and phase in ("explain", "index") and st["j"] > 0:
-                before = self.check(dict(spec, prep=dict(spec["prep"], execs=spec["prep"]["execs"][:st["j"]])), mode)
-            return before + [{"status": "fail", "j": st["j"], "errors": [f"index run raised {msg}; the oracle did not"], "sqlstate": getattr(e, "sqlstate", None),
+                return res + [{"status": "both_error", "j": st["j"] if st else 0, "errors": [f"index run raised {msg}; the oracle raised too: {oerr[:300]}"]}]
+            return res + [{"status": "fail", "j": st["j"], "errors": [f"index run raised {msg}; the oracle did not"], "sqlstate": getattr(e, "sqlstate", None),
                      "observed": f"ERROR {msg}", "expected": "rows"}]
 
     def q(self, conn, sql):
@@ -1216,13 +1218,15 @@ class Case:
         except psycopg.Error as e:
             self.dml_error(sql, e, False)
 
-    def compare(self, spec, mode, out):
-        """Judges each comparison of a check, inside its transaction (so in its snapshot under
+    def compare(self, spec, mode, out, only=None):
+        """Judges each comparison of a check (or one: `only`), inside its transaction (so in its snapshot under
         REPEATABLE READ and SERIALIZABLE): the returned rows are looked up again by id."""
         res = []
         for x in ORACLE_SETS:
             self.q(self.A, x)
         for j, q, sub in spec_queries(spec):
+            if only is not None and j != only:
+                continue
             if out["skip"].get(j):
                 res.append({"status": "skip", "j": j})
                 continue
@@ -1254,9 +1258,10 @@ class Case:
             # (a calipers bitmap scan under a sort: the answer is exact in every mode. Not for a statement
             # prepared in auto mode: its EXPLAIN is the plan cache's fifth call and its run the sixth,
             # where Postgres first weighs the generic plan, so the run can take another plan than the
-            # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule)
+            # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule. The first two executions, calls
+            # 1 to 4, always get plans of their own)
             # (a LATERAL's queries share one plan, its first)
-            bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and spec["form"] != "prep_auto"
+            bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and (spec["form"] != "prep_auto" or j < 2)
             errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap)
             errs += extra
             if spec["form"] == "cursor" and out["absolute"]:

@@ -33,7 +33,12 @@ runs:
         sudo useradd --create-home vecbench
         sudo install -d -o vecbench -m 755 /srv/once
         sudo mkdir -p /opt/previous
-        sudo apt-get install -yq --no-install-recommends postgresql-server-dev-$pg
+        # (pg_config alone: the package it is in brings 92 MB of clang, and Ubuntu's mirror once took an hour for that)
+        if [ ! -x /usr/lib/postgresql/$pg/bin/pg_config ]; then
+          apt-get download -q postgresql-server-dev-$pg
+          dpkg-deb -x postgresql-server-dev-${pg}_*.deb server-dev
+          sudo cp server-dev/usr/lib/postgresql/$pg/bin/pg_config /usr/lib/postgresql/$pg/bin/
+        fi
         sudo cp -a --parents /usr/lib/postgresql/$pg /usr/share/postgresql/$pg /opt/previous
         case $pg in
           17) sums="7238943f280fa9b23a2c00eb2d04a34bc40b3b7ddfa39d0956cef58daecba5b3 abe1232dd192d7b594194d716b44865131033d39d34e13c63886257722ac3dd2" ;;
