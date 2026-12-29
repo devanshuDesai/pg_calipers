@@ -58,15 +58,19 @@ extension_sql!(
 -- distance (as <=> gives) for vquery, a Euclidean one (as <-> gives) for vquery_l2. The measure
 -- is in the type, so the planner can only pair a query with an index that measures the same way.
 CREATE TYPE vquery AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
+-- (the planner's estimate of the rows ==> keeps: `vsel`)
+CREATE FUNCTION calipers_vquery_sel(internal, oid, internal, integer) RETURNS float8
+    STABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_sel_wrapper';
+-- (a call reads the row's vectors: 5 to 30 us, some 500 times a comparison of integers)
 CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector, @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
 CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector[], @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
 CREATE FUNCTION vquery(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery;
-CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+CREATE FUNCTION calipers_vquery_lookup(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
     STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 -- (q is a record: a variable of the type @extschema@.vquery would be looked up by that name as the function is
 -- compiled, before the schema's check below: red team round 36, V1)
@@ -104,16 +108,19 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
+-- (what users call: it looks the names up once a statement, not once a row: `vquery::looked_up`)
+CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+    STABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_of_wrapper';
 CREATE TYPE vquery_l2 AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
 CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector, @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
 CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector[], @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
 CREATE FUNCTION vquery_l2(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery_l2
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery_l2;
-CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+CREATE FUNCTION calipers_vquery_l2_lookup(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
     STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 -- (q is a record: a variable of the type @extschema@.vquery_l2 would be looked up by that name as the function is
 -- compiled, before the schema's check below: red team round 36, V1)
@@ -151,6 +158,8 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
+CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+    STABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_of_wrapper';
 CREATE FUNCTION calipers_set_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_l2_distance_wrapper';
 CREATE FUNCTION calipers_set_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8

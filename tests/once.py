@@ -15262,6 +15262,174 @@ def t_x95_ordered_path_as_bitmap():
         p.destroy()
 
 
+def t_x96_rows_of_a_search():
+    """X96: the planner's estimate of the rows `==>` keeps, asked of a sample of the index's rows (up to 0.6.0: 1 in 1,000 for every query).
+    30,000 rows about 300 centers, 1 in 10 with no vector, and 20,000 rows of sets of 1 to 4 vectors. (a) The estimate against the count:
+    within a factor of 1.6 where 300 rows or more match, at most 60 where fewer do; for one name, AND, OR, AND NOT, AT LEAST and ANY of an
+    array, on vectors, on sets, on a partition and in a partial index. (b) Where the index cannot tell, the old guess, and no error: a
+    generic plan, a role under row security, no index, a query of another dimension, no cache on the node; a NULL query keeps no row.
+    (c) The plan follows: the first ten ids of a common name by the b-tree on id, of a rare one by this index; and the same rows either way."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        rng = np.random.default_rng(96)
+        centers = rng.normal(size=(300, 32))
+        weight = 1 / np.arange(1, 301)
+        weight /= weight.sum()
+        near = lambda k: centers[k] + rng.normal(size=32) * 0.25
+        lit = lambda v: "'[" + ",".join(f"{x:.4f}" for x in v) + "]'::vector"
+        p.sql("CREATE TABLE docs (id int, part int, embedding vector(32)); CREATE TABLE sets (id int, faces vector(32)[])")
+        with p.connect() as c:
+            with c.cursor().copy("COPY docs FROM STDIN") as cp:
+                for i, k in enumerate(rng.choice(300, size=30_000, p=weight)):
+                    cp.write_row((i, i % 2, None if i % 10 == 9 else lit(near(k))[1:-9]))
+            with c.cursor().copy("COPY sets FROM STDIN") as cp:
+                for i in range(20_000):
+                    ks = rng.choice(300, size=rng.integers(1, 5), p=weight, replace=False)
+                    cp.write_row((i, "{" + ",".join('"' + lit(near(k))[1:-9] + '"' for k in ks) + "}"))
+            for sql in ("CREATE TABLE parts (LIKE docs) PARTITION BY LIST (part)", "CREATE TABLE parts0 PARTITION OF parts FOR VALUES IN (0)", "CREATE TABLE parts1 PARTITION OF parts FOR VALUES IN (1)",
+                        "INSERT INTO parts SELECT * FROM docs", "CREATE TABLE half AS SELECT * FROM docs", "CREATE TABLE bare AS SELECT * FROM docs", "CREATE TABLE secret AS SELECT * FROM docs",
+                        "CREATE INDEX docs_ix ON docs USING calipers (embedding vector_cosine_ops)", "CREATE INDEX docs_id ON docs (id)", "CREATE INDEX parts_ix ON parts USING calipers (embedding vector_cosine_ops)",
+                        "CREATE INDEX half_ix ON half USING calipers (embedding vector_cosine_ops) WHERE part = 0", "CREATE INDEX secret_ix ON secret USING calipers (embedding vector_cosine_ops)",
+                        "CREATE INDEX sets_ix ON sets USING calipers (faces vector_set_cosine_ops)", "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", "CREATE POLICY own ON secret USING (part = 0)",
+                        "CREATE ROLE reader", "GRANT SELECT ON secret TO reader", "VACUUM ANALYZE"):
+                c.execute(sql)
+
+            def ask(col, text, ks, r=0.25, d=32, kind="vquery"):
+                names = [chr(97 + i) for i in range(len(ks))]
+                return f"{col} ==> {kind}('{text}', ARRAY{names}, ARRAY[{','.join(lit(centers[k][:d]) for k in ks)}], {r})"
+
+            def rows(table, cond):
+                return c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM {table} WHERE {cond}").fetchone()[0][0]["Plan"]["Plan Rows"]
+
+            bad, seen = [], []
+            for table, cond in [("docs", ask("embedding", "a", [k], r)) for k in (0, 3, 40, 200) for r in (0.02, 0.1, 0.3)] + [
+                    ("docs", ask("embedding", "a", [0], 1.0)), ("docs", ask("embedding", "a", [0], 2.0)), ("docs", ask("embedding", "a OR b", [0, 1])), ("docs", ask("embedding", "a AND NOT b", [0, 1])),
+                    ("docs", ask("embedding", "a AND b", [0, 1], 0.9)), ("docs", ask("embedding", "AT LEAST 2 OF [a, b, c]", [0, 1, 2], 0.9)),
+                    ("docs", ask("embedding", "a", [0]).replace("==> ", "==> ANY (ARRAY[") + ", " + ask("", "a", [5])[5:] + "])"),
+                    ("parts", "part = 1 AND " + ask("embedding", "a", [0])), ("half", "part = 0 AND " + ask("embedding", "a", [0])),
+                    *[("sets", ask("faces", "a", [k])) for k in (0, 3, 40, 200)], ("sets", ask("faces", "a AND b", [0, 1])), ("sets", ask("faces", "a OR b", [0, 1])),
+                    ("sets", ask("faces", "a AND NOT b", [0, 1])), ("sets", ask("faces", "AT LEAST 2 OF [a, b, c]", [0, 1, 2]))]:
+                n, got = c.execute(f"SELECT count(*) FROM {table} WHERE {cond}").fetchone()[0], rows(table, cond)
+                seen.append((n, got))
+                if not (n / 1.6 <= got <= n * 1.6 if n >= 300 else got <= 60 or got <= 1.6 * n):
+                    bad.append((table, cond[:60], n, got))
+            check("X96 (a): the estimate of the rows ==> keeps is near the count", not bad and max(n for n, _ in seen) > 20_000 and min(n for n, _ in seen) < 60, f"{bad}; (count, estimate): {seen}")
+            # (1 in 1,000 of the rows, rounded; of half of them where a policy or a partition keeps half)
+            guess, bad = (28, 32), []
+            common = ask("embedding", "a", [0])
+            v = common.split("ARRAY[")[2].split("]'::vector]")[0] + "]'::vector"
+            c.execute(f"PREPARE g(float8) AS SELECT id FROM docs WHERE embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}], $1)")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            for name, got, want in (("a generic plan", c.execute("EXPLAIN (FORMAT JSON) EXECUTE g(0.25)").fetchone()[0][0]["Plan"]["Plan Rows"], guess), ("no index", rows("bare", common), guess),
+                                    ("another dimension", rows("docs", ask("embedding", "a", [0], d=16)), guess), ("a Euclidean query", rows("docs", ask("embedding", "a", [0], kind="vquery_l2")), guess),
+                                    ("a NULL query", rows("docs", "embedding ==> NULL::vquery"), (0, 1))):
+                if not want[0] <= got <= want[1]:
+                    bad.append((name, got))
+            c.execute("RESET plan_cache_mode")
+            owner = rows("secret", common)
+            c.execute("SET ROLE reader")
+            under = rows("secret", common)
+            c.execute("RESET ROLE")
+            if not (10 <= under <= 16 and owner > 1000):
+                bad.append(("row security", under, owner))
+        p.stop()
+        shutil.rmtree(p.dir / "pg_calipers")
+        p.start()
+        with p.connect() as c:
+            got = c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM docs WHERE {common}").fetchone()[0][0]["Plan"]["Plan Rows"]
+            n = c.execute(f"SELECT count(*) FROM docs WHERE {common}").fetchone()[0]
+            if not guess[0] <= got <= guess[1] or n < 1000:
+                bad.append(("no cache on the node", got, n))
+        check("X96 (b): where the index cannot tell, the old guess stands, with no error", not bad, f"{bad}; under row security {under}, for the owner {owner}")
+        with p.connect() as c:
+            c.execute("SELECT calipers_prewarm('docs_ix'::regclass)")
+            bad, plans = [], {}
+            for name, k, want in (("common", 0, "docs_id"), ("rare", 280, "docs_ix")):
+                sql = f"SELECT id FROM docs WHERE {ask('embedding', 'a', [k], 0.2)} ORDER BY id LIMIT 10"
+                plans[name] = str(c.execute("EXPLAIN " + sql).fetchall())
+                got = c.execute(sql).fetchall()
+                with c.transaction():
+                    c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                    truth = c.execute(sql).fetchall()
+                if want not in plans[name] or got != truth or not got:
+                    bad.append((name, got, truth, plans[name]))
+            check("X96 (c): the first ids of a common name come by the b-tree on id, of a rare name by this index", not bad, f"{bad}")
+    finally:
+        p.destroy()
+
+
+def t_x97_names_from_a_table():
+    """X97: `vquery(query, dictionary, radius)` looks its names up once for all rows of a statement (up to 0.6.0: once a row, some 60 us
+    each). (a) A filter over 3,000 rows calls the lookup a few times, and gives the rows that the vectors written out give; so does a query
+    that differs from row to row. (b) What it remembers ends with the snapshot: the dictionary changed between two calls of one expression
+    of a PL/pgSQL loop, and by another session; a role that may not read the dictionary gets an error after one that may. (c) An update of
+    the extension from 0.6.0 makes what a new install makes (skipped where this install has no script of 0.6.0)."""
+    p = Node("pri", 28999).init(conf="track_functions = 'all'\n").start()
+    extensions(p)
+    try:
+        p.sql("CREATE TABLE people (name text PRIMARY KEY, embedding vector(3)); CREATE TABLE photos (id int, who text, face vector(3)); CREATE ROLE guest")
+        p.sql("INSERT INTO people VALUES ('ann', '[1,0,0]'), ('bob', '[0,1,0]'), ('eve', '[0,0,1]')")
+        p.sql("INSERT INTO photos SELECT i, (ARRAY['ann', 'bob', 'eve'])[1 + i % 3], ARRAY[(i % 3 = 0)::int + 0.01 * random(), (i % 3 = 1)::int, (i % 3 = 2)::int]::vector FROM generate_series(1, 3000) i")
+        with p.connect() as c:
+            calls = lambda: c.execute("SELECT coalesce(sum(calls), 0) FROM pg_stat_xact_user_functions WHERE funcname = 'calipers_vquery_lookup'").fetchone()[0]
+            with c.transaction():
+                got = c.execute("SELECT id FROM photos WHERE face ==> vquery('ann OR bob', 'people', 0.2) ORDER BY id").fetchall()
+                once = calls()
+            want = c.execute("SELECT id FROM photos WHERE face ==> vquery('ann OR bob', ARRAY['ann', 'bob'], ARRAY['[1,0,0]', '[0,1,0]']::vector[], 0.2) ORDER BY id").fetchall()
+            own = c.execute("SELECT count(*), count(*) FILTER (WHERE face ==> vquery(who, 'people', 0.2)), count(*) FILTER (WHERE face ==> vquery(CASE WHEN id % 2 = 0 THEN who ELSE 'ann' END, 'people', 0.2)) FROM photos").fetchone()
+            check("X97 (a): the names are looked up a few times a statement, and the rows are those of the vectors written out", got == want and len(got) == 2000 and once <= 3 and own == (3000, 3000, 2000),
+                  f"{len(got)} rows of {len(want)}, {once} lookups; a query of each row's own: {own}")
+            c.execute("""CREATE FUNCTION steps() RETURNS text[] LANGUAGE plpgsql AS $$ DECLARE got text[]; q vquery; BEGIN
+                FOR i IN 1..4 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    got := got || (q.vectors[1])::text;
+                    IF i = 2 THEN UPDATE people SET embedding = '[0.5,0.5,0]' WHERE name = 'ann'; END IF;
+                END LOOP;
+                RETURN got; END $$""")
+            steps = c.execute("SELECT steps()").fetchone()[0]
+            c.execute("""CREATE PROCEDURE watch(INOUT got text[] DEFAULT '{}') LANGUAGE plpgsql AS $$ DECLARE q vquery; BEGIN
+                FOR i IN 1..40 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    got := got || (q.vectors[1])::text;
+                    COMMIT;
+                    PERFORM pg_sleep(0.05);
+                END LOOP; END $$""")
+            other = threading.Timer(0.8, lambda: p.sql("UPDATE people SET embedding = '[0,0.5,0.5]' WHERE name = 'ann'"))
+            other.start()
+            seen = c.execute("CALL watch()").fetchone()[0]
+            other.join()
+            c.execute("""CREATE PROCEDURE turns() LANGUAGE plpgsql AS $$ DECLARE q vquery; BEGIN
+                FOR i IN 1..2 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    SET LOCAL ROLE guest;
+                END LOOP; END $$""")
+            try:
+                c.execute("CALL turns()")
+                denied = "no error"
+            except psycopg.Error as e:
+                denied = str(e).split("\n")[0]
+            c.execute("RESET ROLE")
+            check("X97 (b): a changed dictionary is read again, and a role that may not read it is refused", steps == ["[1,0,0]"] * 2 + ["[0.5,0.5,0]"] * 2 and seen[0] == "[0.5,0.5,0]" and seen[-1] == "[0,0.5,0.5]" and "permission denied" in denied,
+                  f"{steps}; {[seen[0], seen[-1]]}; {denied}")
+        if not p.one("SELECT count(*) FROM pg_available_extension_versions WHERE name = 'pg_calipers' AND version = '0.6.0'"):
+            return skip("X97 (c)", "no script of pg_calipers 0.6.0 in this install")
+        made = {}
+        for db, how in (("fresh", "CREATE EXTENSION pg_calipers"), ("updated", "CREATE EXTENSION pg_calipers VERSION '0.6.0'; ALTER EXTENSION pg_calipers UPDATE")):
+            p.sql(f"CREATE DATABASE {db}")
+            p.sql(f"CREATE EXTENSION vector; CREATE SCHEMA cal; {how.replace('EXTENSION pg_calipers', 'EXTENSION pg_calipers SCHEMA cal', 1)}", db=db)
+            made[db] = p.sql("""SELECT 'version', extversion, '', '' FROM pg_extension WHERE extname = 'pg_calipers'
+                UNION ALL SELECT 'function', oid::regprocedure::text, md5(row(prosrc, probin, provolatile, proisstrict, proparallel, procost, prosecdef, proconfig, prolang, prorettype::regtype, proargnames, pg_get_function_sqlbody(oid))::text),
+                                 coalesce(proacl::text, '') FROM pg_proc WHERE pronamespace = 'cal'::regnamespace
+                UNION ALL SELECT 'operator', oid::regoperator::text, oprrest::regproc::text, oprjoin::regproc::text FROM pg_operator WHERE oprnamespace = 'cal'::regnamespace
+                UNION ALL SELECT 'member', regexp_replace(pg_describe_object(classid, objid, objsubid), '\\d{5,}', '#'), '', '' FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e'
+                              AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_calipers') ORDER BY 1, 2, 3""", db=db)
+        differ = set(made["fresh"]) ^ set(made["updated"])
+        check("X97 (c): an update from 0.6.0 makes what a new install makes", not differ and len(made["fresh"]) > 60, f"{len(made['fresh'])} objects; {sorted(differ)[:6]}")
+    finally:
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
