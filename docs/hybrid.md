@@ -76,7 +76,7 @@ SELECT id FROM photos WHERE caption ==> 'beach' AND faces ==> vquery('ann', 'peo
 
 **Do not write `AND NOT` before the `faces` condition in such a query, unless you first run `SET bitbm25.enable_index_probe = off`.** With the setting on, its default, pg_bitbm25 0.1.1 can
 lose the `NOT`, and the query then gives wrong rows. This is a fault of pg_bitbm25, not yet corrected there. `NOT` inside one `vquery` (`'ann AND NOT bob'`) is not affected.
-`tests/once.py` X98 checks both forms, the second with the setting off.
+`tests/once.py` X98 checks both forms, the `AND NOT` with the setting off.
 
 ## Operations
 

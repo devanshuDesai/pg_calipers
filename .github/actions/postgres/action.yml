@@ -25,12 +25,13 @@ runs:
         name: extensions-${{ inputs.pg }}
     - if: inputs.extensions == 'true'
       shell: bash
+      # (/srv/once: under /opt, which everyone may write to here, pg_calipers uses no cache_dir, as it should.)
       # (/opt/previous: this Postgres with pg_calipers 0.5.0, for the tests of an older version's indexes and library; and the script of
       # 0.6.0, from which an update is tested. pg_config finds its directories from where it lies, so a copy is an install of its own.)
       run: |
         pg=${{ inputs.pg }} site=https://github.com/devanshuDesai/pg_calipers/releases/download
         sudo useradd --create-home vecbench
-        sudo install -d -o vecbench -m 755 /opt/once
+        sudo install -d -o vecbench -m 755 /srv/once
         sudo mkdir -p /opt/previous
         sudo apt-get install -yq --no-install-recommends postgresql-server-dev-$pg
         sudo cp -a --parents /usr/lib/postgresql/$pg /usr/share/postgresql/$pg /opt/previous

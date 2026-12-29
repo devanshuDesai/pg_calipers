@@ -6883,7 +6883,7 @@ impl ScanState {
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
         let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(self.delta_rows, |l| l.rows);
-        let mut damaged = false;
+        let (mut damaged, mut widened) = (false, false);
         if self.inner {
             self.scratch = spare_scratch(); // (`mark_inner`)
         }
@@ -6980,7 +6980,12 @@ impl ScanState {
                     // SAFETY: the scan's table and snapshot, open while it is.
                     let short = unsafe { short_of_visible(self.heap, self.snapshot, &hits, need, live) };
                     if short > 0 {
-                        need = (need + short).min(rows);
+                        // (From the second time on at least twice as many. `need` counts vectors and `live` rows: of
+                        // an index of sets, a search for more rows than the table has got nearer to every vector by
+                        // the few hidden rows a time. On 2,000 sets that was thousands of searches, over a minute
+                        // for the first row of a MaxSim scan at calipers.probes 1, against 6 ms at 0: once.py X99.)
+                        need = (need + if widened { short.max(need) } else { short }).min(rows);
+                        widened = true;
                         continue;
                     }
                 }

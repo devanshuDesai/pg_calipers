@@ -3555,8 +3555,8 @@ def t_w2_worker_faults():
           f"{len(kills)} terminated, {stopped} stopped in their folds, gone in {[round(g, 2) for g in gone_in]} s; crash lines {crashed(log)[:2]}; "
           f"folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
 
-    # (e) a fold made by hand, under statement_timeout at a quarter of the time an equal fold took (half
-    # was not enough: e1's fold once ended before it, faster than e0's first): it stops within 0.2 s of
+    # (e) a fold made by hand, under statement_timeout at a quarter of the time the fastest of four equal folds took
+    # (of the first alone, a slow write to disk made it 10 times a fold's usual time, and e1's fold ended before the timeout): it stops within 0.2 s of
     # the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
     # error unwinds), moves nothing on, leaves no file, and the next fold works. The tables of (d) and
     # (a) are dropped first, and a checkpoint frees their WAL, so that the test fits in 4 GB of disk.
@@ -3564,11 +3564,13 @@ def t_w2_worker_faults():
         p.sql(f"DROP TABLE {n}")
     p.sql("CHECKPOINT")
     tables(["e0", "e1"], rows=200_000)
-    for t in ("e0", "e1"):
-        p.sql(f"INSERT INTO {t} SELECT id + 5000000, embedding, cat FROM {t} WHERE id < 9000")
-    t0 = time.time()
-    p.sql("SELECT calipers_fold('e0_ix'::regclass)")
-    took = time.time() - t0
+    p.sql("INSERT INTO e1 SELECT id + 5000000, embedding, cat FROM e1 WHERE id < 9000")
+    took = 1e9
+    for k in range(4):
+        p.sql(f"INSERT INTO e0 SELECT id + {5 + k}000000, embedding, cat FROM e0 WHERE id < 9000")
+        t0 = time.time()
+        p.sql("SELECT calipers_fold('e0_ix'::regclass)")
+        took = min(took, time.time() - t0)
     before, files0 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
     err, t0 = "", time.time()
     with p.connect() as c:
@@ -6698,7 +6700,7 @@ def t_x12_distance_bound_ends_scan():
         near = [c.execute(seq, (q,)).fetchall() for q in qs]
         texts = [c.execute("SELECT %s::text", (q,)).fetchone()[0] for q in qs]
     lt = "SELECT id FROM items WHERE embedding <=> %s < %s ORDER BY embedding <=> %s LIMIT 10"
-    ends = {"custom": [], "generic": [], "dead": []}
+    ends = {"custom": [], "generic": [], "before": [], "dead": [], "exact": []}
     wrong, guessed, back, now = [], [], [], ["custom", ""]
     with p.connect() as c:
         c.prepare_threshold = None  # (psycopg prepares nothing: plan_cache_mode alone picks the plan)
@@ -6733,23 +6735,40 @@ def t_x12_distance_bound_ends_scan():
                         wrong.append((mode, name, got, want))
         # Rows dead past the bound, with 8 lists searched: of the first 5 queries' 300 nearest rows, delete all but
         # each query's 1st and 3rd, so that the rows past the bound are dead for a long way.
-        now[0] = "dead"
+        now[0] = "before"
         c.execute("SET plan_cache_mode = auto")
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_seqscan = on")
         far = [c.execute(seq.replace("LIMIT 101", "LIMIT 300"), (q,)).fetchall() for q in qs[:5]]
         keep = {rows[i][0] for rows in far for i in (0, 2)}
         gone = sorted({r[0] for rows in far for r in rows} - keep)
-        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
+        # (8 lists are an approximate search, and which rows they hold depends on the processor's arithmetic. So the measure is the
+        # same search before the deletion: a row it found and that is still there must be found after.)
         bounds = [(rows[2][1] + rows[3][1]) / 2 for rows in far]
+        c.execute("SET enable_indexscan = on")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET calipers.probes = 8")
+        found = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
+        c.execute("RESET calipers.probes")
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
         after = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
         c.execute("SET enable_indexscan = on")
         c.execute("SET enable_seqscan = off")
         c.execute("SET calipers.probes = 8")
+        now[0] = "dead"
+        for q, t, want, had in zip(qs[:5], bounds, after, found):
+            got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
+            if got != [i for i in want if i in got] or not {i for i in had if i in want} <= set(got):
+                wrong.append(("dead", "d < t", got, want, had))
+        now[0] = "exact"
+        c.execute("SET calipers.recall = 1; SET calipers.probes = 0")
         for q, t, want in zip(qs[:5], bounds, after):
             got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
             if got != want:
-                wrong.append(("dead", "d < t", got, want))
+                wrong.append(("dead, exact", "d < t", got, want))
+        c.execute("RESET calipers.recall")
         c.execute("RESET calipers.probes")
     check("X12: under a distance bound, 165 searches in 8 forms (custom and generic plans, and with dead rows) give a sequential scan's rows",
           not wrong, f"{len(wrong)} wrong: {wrong[:2]}")
@@ -13517,9 +13536,9 @@ def t_x84_threads_hold_signals():
     bads.append(exact(n, plan="index", nq=10)[0])
     stop.set()
     w.join()
-    kinds = {k: sum(k in what for what in seen.values()) for k in ("calipers fold", "calipers rebuild", "postgres 1")}
+    kinds = {k: sum(k in what for what in seen.values()) for k in ("calipers fold", "calipers rebuild", "postgres: bench ")}  # (the last: the sessions)
     check("X84: every thread beside a process's own, in builds, folds by hand, fold workers and a cache made again, holds the signals Postgres handles",
-          not takes and kinds["calipers fold"] >= 4 and kinds["postgres 1"] >= 12 and in_workers == 4 and sum(bads) == 0,
+          not takes and kinds["calipers fold"] >= 4 and kinds["postgres: bench "] >= 12 and in_workers == 4 and sum(bads) == 0,
           f"{len(seen)} threads seen {kinds}; {len(takes)} took signals {list(takes.values())[:2]}; {in_workers} folds in workers; {bads} of 10 differ")
     check("X84: a session has one thread again after its build and each of 12 folds", set(lefts) == {1}, f"threads left {lefts}")
 
@@ -15359,7 +15378,7 @@ def t_x96_rows_of_a_search():
                 bad.append(("no cache on the node", got, n))
         check("X96 (b): where the index cannot tell, the old guess stands, with no error", not bad, f"{bad}; under row security {under}, for the owner {owner}")
         with p.connect() as c:
-            c.execute("SELECT calipers_prewarm('docs_ix'::regclass)")
+            c.execute("SELECT calipers_rebuild('docs_ix'::regclass)")  # (which waits: the worker may still be making the cache)
             bad, plans = [], {}
             for name, k, want in (("common", 0, "docs_id"), ("rare", 280, "docs_ix")):
                 sql = f"SELECT id FROM docs WHERE {ask('embedding', 'a', [k], 0.2)} ORDER BY id LIMIT 10"
@@ -15555,6 +15574,44 @@ def t_x98_words_and_faces():
     finally:
         p.destroy()
 
+
+def t_x99_sets_and_hidden_rows():
+    """X99: an approximate search of an index of sets for more rows than the table has, some of them deleted and not yet vacuumed. The
+    search widened by the few hidden rows it met each time, though it counts vectors and there are many to a row: thousands of searches,
+    over a minute for one row of 2,000 (the fuzzer's find, in CI's first run). (a) A MaxSim scan at calipers.probes 1 and (b) a search by one
+    vector make at most 12 searches a query vector, and give rows of the table in order."""
+    p = Node("pri", 28999).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        rng = np.random.default_rng(99)
+        lit = lambda v: "[" + ",".join(f"{x:.4f}" for x in v) + "]"
+        members = lambda vs: "{" + ",".join('"' + lit(v) + '"' for v in vs) + "}"
+        with p.connect() as c:
+            c.execute("CREATE TABLE docs (id int, tenant int, v halfvec(32)[])")
+            with c.cursor().copy("COPY docs FROM STDIN") as cp:
+                for i in range(2000):
+                    cp.write_row((i, i % 5, members(rng.normal(size=(6, 32)) + rng.normal(size=32))))
+            c.execute("CREATE INDEX docs_v ON docs USING calipers (v halfvec_set_l2_ops) WITH (lists = 2)")
+            c.execute("VACUUM ANALYZE docs")
+            c.execute("DELETE FROM docs WHERE id % 97 = 0")
+            c.execute("SET enable_seqscan = off; SET enable_sort = off; SET calipers.probes = 1; SET calipers.hedge = 0; SET statement_timeout = '60s'; SET calipers.k = 1990")
+            c.execute("SET calipers.inject_fault = 'maxsim_streams'")  # (a MaxSim scan keeps to its streams, where it would read the table: with a filter column it can)
+            for name, query, op, vectors in (("(a) MaxSim", f"'{members(rng.normal(size=(4, 32)))}'::halfvec(32)[]", "<<->>", 4), ("(b) one vector", f"'{lit(rng.normal(size=32))}'::halfvec(32)", "<->", 1)):
+                sql = f"SELECT id, v {op} {query} AS d FROM docs WHERE tenant + 0 = 3 ORDER BY v {op} {query} LIMIT 10"
+                t0 = time.time()
+                try:
+                    plan = c.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql).fetchone()[0][0]["Plan"]
+                    rows = c.execute(sql).fetchall()
+                except psycopg.errors.QueryCanceled:
+                    plan, rows = {}, []
+                took = time.time() - t0
+                scan = plan.get("Plans", [{}])[0]
+                searches = [v for k, v in scan.items() if k == "Calipers Searches"]
+                ok = len(rows) == 10 and [r[1] for r in rows] == sorted(r[1] for r in rows) and "Index" in str(scan.get("Node Type")) and all(r[0] % 97 and r[0] % 5 == 3 for r in rows)
+                check(f"X99 {name}: a search for more rows than there are, with rows deleted, is a few searches", ok and took < 5 and len(searches) == 1 and searches[0] <= 12 * vectors,
+                      f"{len(rows)} rows, {took:.2f} s, searches {searches}, {[(k, v) for k, v in scan.items() if 'alipers' in k][:6]}, {str(scan)[:200]}")
+    finally:
+        p.destroy()
 
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 

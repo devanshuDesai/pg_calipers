@@ -38,9 +38,12 @@ code=0
 "${psql[@]}" -d chk -P format=csv -P null=NULL -P footer=off -f sql/check.sql > "$dir/check.out" 2>&1 || code=$?
 count() { grep -cE "(^|,)$1(,|\$)" "$dir/check.out" || true; }
 false_=$(count f) null=$(count NULL) true_=$(count t) skipped=$(grep -c '^skipped' "$dir/check.out" || true)
-echo "check.sql: exit $code; lines with true $true_, false $false_, NULL $null; $skipped skipped"
+# (each error the script expects is announced on the line before it)
+unlike=$(awk '/^an ERROR .* is expected next:$/ { if (want) bad++; want = 1; split($0, q, "\""); text = q[2]; next }
+  /ERROR:/ { if (!want || !index($0, text)) bad++; want = 0 } END { print bad + want + 0 }' "$dir/check.out")
+echo "check.sql: exit $code; lines with true $true_, false $false_, NULL $null; $skipped skipped; $unlike errors not as announced"
 [ -z "${CHECK_KEEP:-}" ] || cp "$dir/check.out" "$CHECK_KEEP"
-if [ "$code" != 0 ] || [ "$false_" != 0 ] || [ "$skipped" != 0 ] || [ "$true_" -lt 70 ] || grep -q 'PANIC\|terminated by signal' "$dir/server.log"; then
+if [ "$code" != 0 ] || [ "$false_" != 0 ] || [ "$null" != 0 ] || [ "$skipped" != 0 ] || [ "$unlike" != 0 ] || [ "$true_" -lt 70 ] || grep -q 'PANIC\|terminated by signal' "$dir/server.log"; then
   tail -40 "$dir/check.out"; tail -20 "$dir/server.log"
   exit 1
 fi

@@ -1323,7 +1323,7 @@ class Run:
         self.seed = seed
         self.minutes = minutes
         self.preload = preload
-        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "skipped_plan": 0, "fail": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
+        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "approximate": 0, "skipped_plan": 0, "fail": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
         self.qkinds = defaultdict(int)
         self.skip_examples = defaultdict(list)
         self.known = defaultdict(int)
@@ -1338,7 +1338,8 @@ class Run:
         print("NOTE", *a, flush=True)
 
     def note_dml_error(self, case, sql, msg):
-        expected = any(x in msg for x in ("longer than", "lock timeout", "current transaction is aborted", "could not serialize"))
+        expected = any(x in msg for x in ("longer than", "lock timeout", "current transaction is aborted", "could not serialize",
+                                                "an inner-product index admits rows up to"))
         self.dml_errors.append({"seed": case.P["seed"], "sql": sql[:400], "error": msg, "expected": expected})
         print(f"DML ERROR ({'expected' if expected else 'UNEXPECTED'}) seed {case.P['seed']}: {msg} :: {sql[:160]}", flush=True)
 
@@ -1359,11 +1360,12 @@ class Run:
                 if r.get("plan") and len(ex) < 4:
                     ex.append({"plan": r["plan"], "where": spec.get("where"), "seed": case.P["seed"], "partial": case.P["partial"]})
                 continue
-            st["comparisons"] += 1
             if r["status"] == "both_error":
                 st["both_error"] += 1
                 self.notes.append(f"both errored: seed {case.P['seed']} {key}: {r.get('errors')}")
                 continue
+            st["comparisons"] += 1
+            st["approximate"] += not is_exact(mode)
             if r.get("recall") is not None:
                 st["recall_sum"] += r["recall"]
                 st["recall_n"] += 1
@@ -1814,10 +1816,17 @@ def main():
                 run.save()
                 (Path(a.out) / f"server-{seed}.log").write_text(node.log())
             print(json.dumps({k: v for k, v in run.summary().items() if k in ("stats", "failures")}, indent=1, default=str))
+            total = lambda what: sum(st.get(what, 0) for st in run.stats.values())
+            # What ends a run with an error: a wrong answer, a crash, an alarm in the server's log, a change that the server refused
+            # and should not have, a check that only errors answered, a case the fuzzer broke off, and a run that compared nothing.
+            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (README), but only as the rare thing it is.
+            short = sum(n for k, n in run.known.items() if k[:3] in ("K1 ", "K4 ", "K5 "))
+            wrong = [f for f in run.failures if (f.get("kind") or "")[:3] not in ("K1 ", "K4 ", "K5 ")]
             broken = [c for c in run.cases if "error" in c]
-            compared = sum(st.get("comparisons", 0) for st in run.stats.values())
-            print(f"{len(run.cases)} cases, {compared} comparisons, {len(run.failures)} failures, {len(broken)} cases the fuzzer itself broke off: {[c['error'][:200] for c in broken]}")
-            if run.failures or broken or not compared:
+            refused = [e for e in run.dml_errors if not e["expected"]]
+            print(f"{len(run.cases)} cases, {total('comparisons')} comparisons ({total('approximate')} approximate, {short} of them short), {len(wrong)} failures, "
+                  f"{total('both_error')} checks answered by errors alone, changes refused: {[e['error'] for e in refused][:5]}, cases broken off: {[c['error'][:200] for c in broken]}")
+            if wrong or broken or refused or total("both_error") or total("comparisons") < 100 or short > 3 + total("approximate") * 0.005:
                 sys.exit(1)
         elif a.cmd == "minimize":
             minimize(a.file, a.minutes)

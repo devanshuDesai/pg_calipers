@@ -2579,6 +2579,9 @@ The index format is the same, so the indexes stay as they are. Install the packa
 every page of the table. The rows were right, but the search read the whole table. On 100,000 rows such searches took 12 to 829 ms, and now take 0.2 to 0.6 ms. One case is left, see "Not yet".
 A `==>` query that keeps nearly all rows now reads the table, which can be slower than the index: 660 ms against 60 to 190 ms on the same rows.
 
+It also corrects an approximate search of an array column (sets, MaxSim) with `calipers.probes` or `calipers.recall`, when the table holds deleted rows not yet vacuumed and
+the search wants about as many rows as the table has. It repeated the search up to 1,166 times: 7 to 10 s in our test of 2,000 rows, now 20 searches and 0.1 s.
+
 ### To 0.6.0
 
 0.6.0 marks its index pages and cache files with new names, and there is no update script from an earlier version. The table's rows and pgvector's columns stay as they
