@@ -15556,8 +15556,8 @@ def t_x98_words_and_faces():
             bad, ranked = look("built")
             check("X98 (a): words with faces: a plan that reads both indexes, and right answers", not bad, f"{bad[:3]}")
             c.execute("SET bitbm25.enable_index_probe = on")
-            got = {r[0] for r in c.execute("SELECT id FROM photos WHERE caption ==> 'w20' AND NOT " + face("p0")).fetchall()}
-            want = {i for i, (said, who, _) in photos.items() if "w20" in said and 0 not in who}
+            got = sorted(r[0] for r in c.execute("SELECT id FROM photos WHERE caption ==> 'w20' AND NOT " + face("p0")).fetchall())
+            want = sorted(i for i, (said, who, _) in photos.items() if "w20" in said and 0 not in who)
             if got and got != want:
                 bad.append(("NOT with index probes on", len(got), len(want)))  # (its known fault gives no row at all: anything else is new)
             print(f"NOTE  X98: words AND NOT a face, bitbm25.enable_index_probe on: {'right' if got == want else f'WRONG, a fault of pg_bitbm25: {len(got)} rows of {len(want)}'}", flush=True)
