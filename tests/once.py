@@ -15621,6 +15621,70 @@ def t_x99_sets_and_hidden_rows():
     finally:
         p.destroy()
 
+def t_x100_zero_query():
+    """X100: a zero query under cosine. No row has a distance to it (NaN), and pgvector's indexes give LIMIT rows all the same; up to 0.6.0
+    this one gave none. (a) The rows come, each once, with NaN, and pass the filters: exact, at calipers.probes 1, from unfolded rows,
+    through a filter of the index and another, by a cursor, past an OFFSET, from a partition, on a node with no cache, and in full where
+    the LIMIT is larger than the table; a bound on the distance keeps none. (b) calipers_verify, calipers_measure_recall and
+    calipers_calibrate leave a zero query out."""
+    p = Node("pri", 28999).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        bad, zero = [], "'[" + ",".join(["0"] * 16) + "]'"
+        near = f"ORDER BY v <=> {zero}"
+        with p.connect() as c:
+            c.execute("CREATE TABLE docs (id int, tenant int, v vector(16))")
+            c.execute("INSERT INTO docs SELECT i, i % 5, (SELECT array_agg(sin(i * 0.7 + j * j) + cos(i * 0.013 * j)) FROM generate_series(1, 16) j)::vector FROM generate_series(1, 5000) i")
+            c.execute("CREATE TABLE parts (LIKE docs) PARTITION BY LIST (tenant)")
+            for k in range(5):
+                c.execute(f"CREATE TABLE parts{k} PARTITION OF parts FOR VALUES IN ({k})")
+            c.execute("INSERT INTO parts SELECT * FROM docs")
+            c.execute("CREATE INDEX docs_v ON docs USING calipers (v vector_cosine_ops, tenant) WITH (lists = 20)")
+            c.execute("CREATE INDEX parts_v ON parts USING calipers (v vector_cosine_ops)")
+            c.execute("INSERT INTO docs SELECT id + 5000, tenant, v FROM docs WHERE id <= 100")
+            c.execute("INSERT INTO docs VALUES (9001, 1, NULL), (9002, 1, '[" + ",".join(["0"] * 16) + "]')")  # (neither is in the index)
+            c.execute("VACUUM ANALYZE docs, parts")
+            c.execute("INSERT INTO docs SELECT id + 6000, tenant, v FROM docs WHERE id <= 100")
+
+            def ask(name, want, sql, sets="", passes=lambda t: True):
+                c.execute("BEGIN")
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off; " + sets)
+                plan = str(c.execute("EXPLAIN " + sql).fetchall())
+                rows = c.execute(sql).fetchall()
+                c.execute("COMMIT")
+                ids = [r[0] for r in rows]
+                if len(ids) != want or len(set(ids)) != want or any(r[1] == r[1] for r in rows) or not all(passes(r[2]) for r in rows) or "Index Scan using" not in plan:
+                    bad.append((name, want, len(ids), len(set(ids)), rows[:2], plan[:120]))
+            for name, sets in (("exact", ""), ("probes 1", "SET LOCAL calipers.probes = 1;"), ("k 1", "SET LOCAL calipers.k = 1;")):
+                ask(name, 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 10", sets)
+                ask(name + ", a tenant", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE tenant = 3 {near} LIMIT 10", sets, lambda t: t == 3)
+                ask(name + ", another filter", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE id % 7 = 2 {near} LIMIT 10", sets)
+            ask("a filter that keeps few", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE id % 500 = 2 {near} LIMIT 10")
+            ask("past an OFFSET", 5, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 5 OFFSET 300")
+            ask("the whole table", 5200, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 9000")
+            ask("partitions", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM parts {near} LIMIT 10")
+            ask("a bound", 0, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE v <=> {zero} < 0.9 {near} LIMIT 10")
+            t0 = time.time()
+            c.execute("SET enable_seqscan = off")
+            verify = c.execute("SELECT \"check\", ok, detail FROM calipers_verify('docs_v', 5200)").fetchall()
+            some = "ARRAY(SELECT v FROM docs WHERE id BETWEEN 1 AND 150)"
+            alone = c.execute(f"SELECT measured, recall FROM calipers_measure_recall('docs_v', 0.9, {some})").fetchone()
+            beside = c.execute(f"SELECT measured, recall FROM calipers_measure_recall('docs_v', 0.9, {some} || {zero}::vector(16))").fetchone()
+            tables = []
+            for more in ("", f" || {zero}::vector(16)"):
+                c.execute(f"SELECT calipers_calibrate('docs_v', {some}{more})")
+                tables.append(c.execute("SELECT array_agg(r::text) FROM calipers_recall('docs_v'::regclass) r").fetchone()[0])
+        p.stop()
+        shutil.rmtree(p.dir / "pg_calipers")
+        p.start()
+        with p.connect() as c:
+            ask("no cache on the node", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 10")
+        check("X100 (a): a zero query under cosine gives rows with NaN for a distance, as pgvector's indexes do", not bad, f"{bad[:4]}")
+        check("X100 (b): the functions that measure an index leave a zero query out", all(r[1] is not False for r in verify) and any(r[1] for r in verify) and alone == beside and alone[0] == 150 and tables[0] == tables[1],
+              f"{verify}; {alone}, {beside}; {[t[:2] for t in tables]}; {time.time() - t0:.0f} s")
+    finally:
+        p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

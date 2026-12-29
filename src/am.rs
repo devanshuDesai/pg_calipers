@@ -6376,6 +6376,7 @@ impl ScanState {
     /// The least ORDER BY value, in the operator's units, of a row whose lower bound is `lower`.
     fn value_least(&self, lower: f64) -> f64 {
         match self.order {
+            _ if self.nowhere() => f64::NAN,
             _ if self.flat => crate::maxsim::ZERO_TERM,
             _ if self.measured_sets => lower, // (in the operator's units already)
             Order::L2 => lower.sqrt().next_down().max(0.0),
@@ -6384,6 +6385,11 @@ impl ScanState {
             Order::Ip if self.mapped.is_some() => ((lower - self.ip_c) / 2.0 - self.ip_err).next_down(),
             Order::Ip => lower,
         }
+    }
+
+    /// Whether the query is a zero vector under cosine, and the index one of single vectors: no row has a distance to it.
+    fn nowhere(&self) -> bool {
+        self.flat && !self.is_set
     }
 
     /// The most, of a row whose upper bound is `upper`.
@@ -7367,10 +7373,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             Order::Cosine => {
                 if ordered {
                     if st.query.iter().all(|&x| x == 0.0) {
-                        if !st.is_set {
-                            return; // cosine distance to a zero vector is undefined: NaN
-                        }
-                        // (from a set it is 1/2, as in `<<=>>`: round 39's fuzzer, where the index gave
+                        // (cosine distance to a zero vector is not a number: every row is as near as any other, and goes
+                        // out under NaN, as pgvector's own indexes give them. Up to 0.6.0 the scan gave no row: once.py
+                        // X100. The search is one for another query, whose order means nothing.
+                        // From a set it is 1/2, as in `<<=>>`: round 39's fuzzer, where the index gave
                         // no row and a sequential scan every row)
                         (st.flat, st.query[0]) = (true, 1.0);
                     }
@@ -7889,7 +7895,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             // Cohere 1M, a LangChain filter that matched no row (the planner guesses that
             // `jsonb_path_match` keeps a third) read all 1,000,003 rows in 9.4 s, against 0.32 s for
             // a sequential scan.
-            if st.drain_at > 0 && st.given >= st.drain_at {
+            if st.drain_at > 0 && st.given >= st.drain_at && !st.nowhere() {
                 if st.drain_now() && st.drain(scan) {
                     return amgettuple(scan, _direction);
                 }
@@ -8019,7 +8025,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 st.given += 1;
                 st.given_ids.push(h.id);
                 (*scan).xs_heaptid = unpack(h.id);
-                *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
+                *(*scan).xs_orderbyvals = if st.nowhere() { f64::NAN } else { st.last }.into_datum().unwrap();
                 *(*scan).xs_orderbynulls = false;
                 // ponytail: with an ORDER BY, a ==> query is only checked on the heap, row by row as
                 // they come out by distance. Narrow the search to the rows that may match (as the
@@ -8716,8 +8722,8 @@ BEGIN
         RAISE EXCEPTION 'calipers_calibrate: % has no list counts to measure (built on too few rows, or on none: calipers.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
-    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
-                    tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
+    query := format('SELECT array_agg(ctid) FILTER (WHERE d <> ''NaN'') FROM (SELECT ctid, (%s OPERATOR(%s) $1::%s)::float8 AS d FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    col, op, typ, tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
     -- (another index could be planned for the same ORDER BY: then this would measure that one. ONLY
     -- above: an index covers its own table's rows, not those of tables that inherit from it)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
@@ -8733,7 +8739,7 @@ BEGIN
     sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     sum3 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
-    -- (a NULL query is skipped: a distance to NULL orders nothing, so the rows it returns are any)
+    -- (a NULL query is skipped, and a zero one under cosine, by the filter above: a distance to it orders nothing, so the rows it returns are any)
     FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
         PERFORM set_config('calipers.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
@@ -8941,7 +8947,7 @@ BEGIN
         EXECUTE query INTO truth, dists USING q.v;
         t_exact := t_exact + extract(epoch FROM clock_timestamp() - t0);
         m := m + 1;
-        CONTINUE WHEN truth IS NULL;
+        CONTINUE WHEN truth IS NULL OR dists[1] = 'NaN';  -- (no row, or a zero query under cosine: no row is nearer than another)
         PERFORM set_config('calipers.recall', target::text, true);
         t0 := clock_timestamp();
         EXECUTE query INTO got, got_d USING q.v;
@@ -9175,8 +9181,8 @@ BEGIN
                                 ORDER BY (%1$s) %2$s $1::%6$s LIMIT %5$s),
              s AS MATERIALIZED (SELECT dist FROM (SELECT (%1$s) %2$s $1::%6$s AS dist FROM ONLY %3$s%4$s) d
                                 WHERE dist <> 'NaN' ORDER BY dist + 0 LIMIT %5$s)
-        SELECT ARRAY(SELECT dist FROM i) AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
-               (SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q$,
+        SELECT ARRAY(SELECT dist FROM i WHERE dist <> 'NaN') AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
+               (SELECT count(DISTINCT row_id) FROM i WHERE dist <> 'NaN') AS distinct_rows$q$,
         CASE WHEN base IS NULL THEN expr ELSE format('(%s)::%s', expr, base) END, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
     -- The queries: rows of the table, at random; from a large table, rows of a sample of its pages
     -- (64 pages or more, and pages enough for 4 times the rows wanted, as the index's count says).

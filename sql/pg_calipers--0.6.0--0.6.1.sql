@@ -96,3 +96,30 @@ BEGIN
 END $$;
 CREATE OR REPLACE FUNCTION @extschema@.vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
     STABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_of_wrapper';
+
+-- An index scan for a zero query under cosine now gives rows, with NaN for their distance, as pgvector's indexes do (it gave
+-- none): the functions that measure an index leave such a query out, as before.
+DO $do$
+DECLARE c record; def text;
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('calipers_calibrate_text', $q1$format('SELECT array_agg(ctid) FROM (SELECT ctid FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    tbl, CASE$q1$, $q1$format('SELECT array_agg(ctid) FILTER (WHERE d <> ''NaN'') FROM (SELECT ctid, (%s OPERATOR(%s) $1::%s)::float8 AS d FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    col, op, typ, tbl, CASE$q1$),
+        ('calipers_calibrate_text', $q1$    -- (a NULL query is skipped: a distance to NULL orders nothing, so the rows it returns are any)
+$q1$, $q1$    -- (a NULL query is skipped, and a zero one under cosine, by the filter above: a distance to it orders nothing, so the rows it returns are any)
+$q1$),
+        ('calipers_measure_recall', $q1$        CONTINUE WHEN truth IS NULL;
+        PERFORM set_config('calipers.recall', target$q1$, $q1$        CONTINUE WHEN truth IS NULL OR dists[1] = 'NaN';  -- (no row, or a zero query under cosine: no row is nearer than another)
+        PERFORM set_config('calipers.recall', target$q1$),
+        ('calipers_verify', $q1$SELECT ARRAY(SELECT dist FROM i) AS by_index$q1$, $q1$SELECT ARRAY(SELECT dist FROM i WHERE dist <> 'NaN') AS by_index$q1$),
+        ('calipers_verify', $q1$(SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q1$, $q1$(SELECT count(DISTINCT row_id) FROM i WHERE dist <> 'NaN') AS distinct_rows$q1$)
+    ) v(name, was, becomes) LOOP
+        def := pg_catalog.pg_get_functiondef((SELECT p.oid FROM pg_catalog.pg_proc p WHERE p.proname OPERATOR(pg_catalog.=) c.name::pg_catalog.name
+                                              AND p.pronamespace OPERATOR(pg_catalog.=) '@extschema@'::pg_catalog.regnamespace));
+        IF pg_catalog.strpos(def, c.was) OPERATOR(pg_catalog.=) 0 THEN
+            RAISE EXCEPTION 'pg_calipers: % is not the function of 0.6.0', c.name;
+        END IF;
+        EXECUTE pg_catalog.replace(def, c.was, c.becomes);
+    END LOOP;
+END $do$;

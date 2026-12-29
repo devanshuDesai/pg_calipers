@@ -23,7 +23,9 @@ A scan with no ORDER BY by distance and no `==>` query, which Postgres 18 runs t
 bitmap when `enable_seqscan` is off, hands the executor every page of the table, so it finds those
 rows too, at the cost of a sequential scan. An ordered scan whose query vector is NULL (a generic
 plan's `$1` bound to NULL; the planner folds a literal NULL away) returns no rows, where a
-sequential scan returns rows with a NULL distance, and so does pgvector's HNSW. Under cosine, a vector longer than 1e15 or shorter than 1e-15 (but not zero) is refused: an insert
+sequential scan returns rows with a NULL distance, and so does pgvector's HNSW. A zero query vector
+under cosine is at no distance from any row: rows come out in any order with NaN for a distance, as from pgvector's indexes
+(up to 0.6.0 none came out: `tests/once.py` X100). Under cosine, a vector longer than 1e15 or shorter than 1e-15 (but not zero) is refused: an insert
 of one raises an error, and so does an ordered scan with one as its query, where a sequential scan
 answers. pgvector computes cosine distance from float4 sums of squares, which lose their accuracy
 near those lengths, and the index's bounds would not hold against them.) Measurements, and what it
@@ -2581,6 +2583,8 @@ A `==>` query that keeps nearly all rows now reads the table, which can be slowe
 
 It also corrects an approximate search of an array column (sets, MaxSim) with `calipers.probes` or `calipers.recall`, when the table holds deleted rows not yet vacuumed and
 the search wants about as many rows as the table has. It repeated the search up to 1,166 times: 7 to 10 s in our test of 2,000 rows, now 20 searches and 0.1 s.
+
+A search by cosine with a zero query vector now gives rows, with NaN for their distance, as pgvector's indexes do. Before, it gave none.
 
 ### To 0.6.0
 

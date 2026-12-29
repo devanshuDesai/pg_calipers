@@ -566,7 +566,7 @@ def window_errors(idx, ora, fn, exact):
     return errs
 
 
-def judge(idx, ora, recheck, spec, exact):
+def judge(idx, ora, recheck, spec, exact, whole=False):
     """idx, ora: [(id, d)]; recheck: {id: d} of the returned ids that are visible and pass the WHERE.
     Returns (errors, recall)."""
     errs = []
@@ -590,7 +590,8 @@ def judge(idx, ora, recheck, spec, exact):
     # a zero query every distance is NaN, so rows it holds come out with NaN too: those count
     # against the oracle's NULL/NaN rows, in its order (NaN before NULL; any NaN row equals another).
     nan_out = sum(1 for r in idx if not finite(r[1]))
-    exp = ora if len(idx) == len(ora) else held + [r for r in ora if not finite(r[1])][:nan_out]
+    # (A bitmap scan reads every page of the table, and so must give those rows too: `whole`.)
+    exp = ora if whole or len(idx) == len(ora) else held + [r for r in ora if not finite(r[1])][:nan_out]
     recall = None
     if exact:
         if len(idx) != len(exp):
@@ -1262,8 +1263,15 @@ class Case:
             # 1 to 4, always get plans of their own)
             # (a LATERAL's queries share one plan, its first)
             bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and (spec["form"] != "prep_auto" or j < 2)
-            errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap)
+            errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap, whole=bitmap)
             errs += extra
+            if ((every_list(self.P, mode) and not bitmap) and self.P["metric"] == "cos" and not self.P.get("sets") and sub.get("bound") is None and spec["form"] != "window"
+                    and not any(float(x) for x in q.strip("[]").split(","))):
+                # (a zero query under cosine: no row has a distance to it, and the scan gives every row the index holds)
+                conds = list(sub["where"]) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
+                holds = self.q(self.A, f"SELECT count(*) FROM t{where_sql(conds)}")[0][0]
+                if len(idx) < min(sub["n"], holds - (sub.get("offset") or 0)):
+                    errs.append(f"a zero query: {len(idx)} rows, of {holds} the index holds")
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
                 for jj, rows in out["absolute"].items():
