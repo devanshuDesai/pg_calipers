@@ -3372,6 +3372,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // has no declared size)
         let dims = PgTupleDesc::from_pg_unchecked((*rel).rd_att).get(0).map_or(-1, |a| a.atttypmod);
         let dims = if dims > 0 { dims as f64 } else { 768.0 };
+        let table = (*(*rel).rd_index).indrelid;
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
         let maxsim = crate::maxsim::order_by((*path).indexorderbys, *(*info).opfamily);
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
@@ -3389,10 +3390,28 @@ unsafe extern "C-unwind" fn amcostestimate(
         };
         // (a MaxSim scan reads each row's set from the table's own column: `maxsim::rescan`; red team round
         // 39, A6: an index on an expression took such a query, which then failed)
-        let cannot = maxsim.is_some() && *(*info).indexkeys == 0;
+        // (nor does a scan order by two distances, as `ORDER BY v <=> a, v <=> b` asks: such a query, which
+        // failed up to 0.6.0, takes a sort)
+        let cannot = maxsim.is_some() && *(*info).indexkeys == 0 || pg_sys::list_length((*path).indexorderbys) > 1;
+        let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
+        // Postgres takes an ordered path whose quals keep some of the rows for a bitmap scan's index path too
+        // (`get_index_paths`), at this path's price, without its order. With no ==> query among its keys that
+        // bitmap is every page of the table (`amgetbitmap`), and the executor then checks each row against the
+        // quals: priced as the few pages the kept rows are on, it won wherever a filter was thought to keep no
+        // more rows than the LIMIT. On 100,000 rows a tenant of 10 rows took 13 ms, against 0.35 ms for the
+        // ordered scan, and `id = ANY (ARRAY(SELECT ...))`, which the planner takes for 10 rows, 4 s with
+        // 10,000 ids, against 6 ms (once.py X95). `get_index_paths` reads the flag after this call, on this
+        // planning's own copy of `info`, and all paths it then looks at have this path's keys, so the flag is
+        // this path's answer; the next path of this index sets it again. (The planner looks at the arms of ORs
+        // last, and skips an index whose flag is off: with a ==> of the first column in an OR the flag stays
+        // on, and a narrow filter beside such an OR can still take the bitmap of every page.)
+        if !(*path).indexorderbys.is_null() {
+            let bitmap = asked && !cannot || or_asks(root, info);
+            // (on again only where Postgres had it on: a table of an access method with no bitmap scans has none)
+            (*info).amhasgetbitmap = bitmap && ((*info).amhasgetbitmap || table_has_bitmaps(table));
+        }
         if (*path).indexorderbys.is_null() || cannot {
             // Without an ORDER BY the index answers a ==> query on its first column, and nothing else.
-            let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
             if !asked || cannot {
                 // (A finite price: a bitmap scan's arithmetic does not survive an infinite one.)
                 (*startup, *total, *selectivity, *correlation, *pages) = (1e12, 1e12, 1.0, 0.0, 0.0);
@@ -3410,18 +3429,6 @@ unsafe extern "C-unwind" fn amcostestimate(
             (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
             price_out(startup, total);
             return;
-        }
-        // Postgres takes an ordered path whose quals keep some of the rows for a bitmap scan's index path too
-        // (`get_index_paths`), at this path's price, without its order. With no ==> query that bitmap is every
-        // page of the table (`amgetbitmap`), and the executor then checks each row against the quals: priced as
-        // the few pages the kept rows are on, it won wherever a filter was thought to keep no more rows than
-        // the LIMIT. On 100,000 rows a tenant of 10 rows took 13 ms, against 0.35 ms for the ordered scan, and
-        // `id = ANY (ARRAY(SELECT ...))`, which the planner takes for 10 rows, 4 s with 10,000 ids, against 6 ms
-        // (once.py X94). So such an index has no bitmap in this query. (`info` is this planning's own copy, and
-        // `get_index_paths` reads the flag after this call. Where another qual of the query holds a ==> on
-        // the first column, a bitmap is of use, and the flag stays.)
-        if !asks_vquery((*info).rel, *(*info).opfamily) {
-            (*info).amhasgetbitmap = false;
         }
         // The share of rows the filter columns' quals keep, as the planner estimates it.
         let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
@@ -3582,31 +3589,65 @@ unsafe extern "C-unwind" fn amcostestimate(
     }
 }
 
-/// Whether a qual of a relation, a join's too, holds a ==> of the operator family of an index's first column:
-/// only such a qual gives that index a bitmap of some of the table's rows.
-unsafe fn asks_vquery(rel: *mut pg_sys::RelOptInfo, family: pg_sys::Oid) -> bool {
+/// Whether Postgres can read `table` through a bitmap (as `get_relation_info` asks).
+unsafe fn table_has_bitmaps(table: pg_sys::Oid) -> bool {
+    // SAFETY: a table of the query being planned, which holds its lock.
+    unsafe {
+        let rel = pg_sys::table_open(table, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let has = (*(*rel).rd_tableam).scan_bitmap_next_tuple.is_some();
+        pg_sys::table_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        has
+    }
+}
+
+/// Whether an OR among a relation's quals (its join quals too) holds a search, `==>`, of the index's first
+/// column that Postgres can make an index qual of: an arm of an OR that a bitmap of this index can answer.
+unsafe fn or_asks(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo) -> bool {
+    struct Asked {
+        root: *mut pg_sys::PlannerInfo,
+        info: *mut pg_sys::IndexOptInfo,
+    }
     #[pg_guard]
-    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, family: *mut std::ffi::c_void) -> bool {
-        // SAFETY: a node of an expression of the query being planned, or null; the caller's Oid.
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, asked: *mut std::ffi::c_void) -> bool {
+        // SAFETY: a node of an expression of the query being planned, or null; the caller's context.
         unsafe {
             if node.is_null() {
                 return false;
             }
+            let Asked { root, info } = *asked.cast::<Asked>();
             // (a search strategy: the distance operators of the family are its ordering ones)
-            let searches = |op| pg_sys::get_op_opfamily_strategy(op, *family.cast::<pg_sys::Oid>()) != 0;
+            let search = |op| pg_sys::get_op_opfamily_strategy(op, *(*info).opfamily) != 0;
+            // (`column`, the index's first, and `query`, which holds nothing of this table's rows and no volatile call)
+            let pair = |column: *mut pg_sys::Node, query: *mut pg_sys::Node| {
+                pg_sys::match_index_to_operand(column, 0, info) && !pg_sys::bms_is_member((*(*info).rel).relid as i32, pg_sys::pull_varnos(root, query)) && !pg_sys::contain_volatile_functions(query)
+            };
+            let sides = |args| {
+                let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+                Some((args.get_ptr(0)?, args.get_ptr(1)?))
+            };
             match (*node).type_ {
-                pg_sys::NodeTag::T_OpExpr if searches((*node.cast::<pg_sys::OpExpr>()).opno) => true,
-                pg_sys::NodeTag::T_ScalarArrayOpExpr if searches((*node.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => true,
-                _ => pg_sys::expression_tree_walker_impl(node, Some(find), family),
+                pg_sys::NodeTag::T_OpExpr => {
+                    let e = node.cast::<pg_sys::OpExpr>();
+                    // (or the other way round, by an operator that has ==> as its commutator)
+                    sides((*e).args).is_some_and(|(l, r)| search((*e).opno) && pair(l, r) || search(pg_sys::get_commutator((*e).opno)) && pair(r, l))
+                }
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => {
+                    let e = node.cast::<pg_sys::ScalarArrayOpExpr>();
+                    (*e).useOr && sides((*e).args).is_some_and(|(l, r)| search((*e).opno) && pair(l, r))
+                }
+                // (the arms of ORs and the ANDs in them; Postgres makes no index qual of what is in a NOT or a CASE)
+                pg_sys::NodeTag::T_BoolExpr if (*node.cast::<pg_sys::BoolExpr>()).boolop != pg_sys::BoolExprType::NOT_EXPR => pg_sys::expression_tree_walker_impl(node, Some(find), asked),
+                pg_sys::NodeTag::T_List => pg_sys::expression_tree_walker_impl(node, Some(find), asked),
+                _ => false,
             }
         }
     }
+    let mut asked = Asked { root, info };
     // SAFETY: the planner's lists of the relation being planned.
     unsafe {
-        let mut family = family;
-        [(*rel).baserestrictinfo, (*rel).joininfo]
-            .into_iter()
-            .any(|list| pgrx::PgList::<pg_sys::RestrictInfo>::from_pg(list).iter_ptr().any(|r| find((*r).clause.cast(), (&raw mut family).cast())))
+        [(*(*info).rel).baserestrictinfo, (*(*info).rel).joininfo].into_iter().any(|list| {
+            pgrx::PgList::<pg_sys::RestrictInfo>::from_pg(list).iter_ptr().any(|r| !(*r).orclause.is_null() && find((*r).clause.cast(), (&raw mut asked).cast()))
+        })
     }
 }
 

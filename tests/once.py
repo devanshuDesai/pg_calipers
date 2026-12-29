@@ -15135,77 +15135,129 @@ def t_x93_vectors_read_from_toast():
     n.destroy()
 
 
-def t_x94_ordered_path_as_bitmap():
-    """X94: Postgres takes an ordered index path whose quals keep some of the rows for a bitmap scan's path too, at the ordered path's
+def t_x95_ordered_path_as_bitmap():
+    """X95: Postgres takes an ordered index path whose quals keep some of the rows for a bitmap scan's path too, at the ordered path's
     price. The bitmap of a calipers scan with no ==> query is every page of the table, so a filter thought to keep no more rows than the
-    LIMIT read the whole table (0.6.0: a tenant of 10 of 100,000 rows in 13 ms, against 0.35 ms). 30,000 rows, and one with a NULL vector
-    in each tenant: (a) such filters (a tenant of 10 rows, three ids, ids from a subquery, two columns, a generic plan, a join's inner
-    side, partitions) are ordered index scans and give a scan's rows; (b) a ==> query still has its bitmap: alone, under OR, with a
-    filter, and beside an ORDER BY of the same column; (c) a count by a filter column with enable_seqscan off keeps its plan and its
-    answer (X42)."""
+    LIMIT read the whole table (0.6.0: a tenant of 10 of 100,000 rows in 13 ms, against 0.35 ms). 30,000 rows with a vector and 3,000
+    with none. (a) No plan of such a filter has a bitmap with no ==> among its index quals, and each gives a scan's distances in order,
+    over the rows with a vector (an index of an ordered scan holds no others: README): also with a ==> that this index cannot answer (on
+    another column, under NOT, ALL of an array), a partial index, partitions, a join, a generic plan. (b) A ==> query keeps its bitmap:
+    alone, under OR (beside an ORDER BY too), with a filter, with an order, with its operands the other way round. (c) An order by two
+    distances, which failed, sorts. (d) A count by a filter column with enable_seqscan off counts the rows with no vector (X42)."""
     p = Node("pri", 28999).init().start()
     extensions(p)
     try:
-        p.sql("CREATE TABLE docs (id int, tenant int, album int, note text, embedding vector(32))")
+        p.sql("CREATE TABLE docs (id int, tenant int, album int, note text, embedding vector(32), other vector(2) DEFAULT '[1,0]')")
         p.sql("INSERT INTO docs SELECT i, i % 3000, i % 50, 'n' || i % 7, CASE WHEN i <= 3000 THEN NULL ELSE "
               "(SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) END FROM generate_series(1, 33000) i")
         p.sql("CREATE INDEX docs_ix ON docs USING calipers (embedding vector_cosine_ops, tenant, album, id)")
-        p.sql("CREATE TABLE parts (LIKE docs) PARTITION BY HASH (tenant)")
+        p.sql("CREATE TABLE part AS SELECT * FROM docs")
+        p.sql("CREATE INDEX part_ix ON part USING calipers (embedding vector_cosine_ops) WHERE tenant < 3")
+        p.sql("CREATE TABLE parts (LIKE docs) PARTITION BY HASH (id)")
         for i in range(3):
             p.sql(f"CREATE TABLE parts{i} PARTITION OF parts FOR VALUES WITH (MODULUS 3, REMAINDER {i})")
         p.sql("INSERT INTO parts SELECT * FROM docs")
         p.sql("CREATE INDEX parts_ix ON parts USING calipers (embedding vector_cosine_ops, tenant, album, id)")
         p.sql("CREATE TABLE asked (t int)")
         p.sql("INSERT INTO asked VALUES (5), (6), (7)")
-        for t in ("docs", "parts", "asked"):
+        p.sql("CREATE FUNCTION asks(vquery, vector) RETURNS boolean IMMUTABLE STRICT LANGUAGE sql AS 'SELECT $2 ==> $1'")
+        p.sql("CREATE OPERATOR <== (LEFTARG = vquery, RIGHTARG = vector, FUNCTION = asks, COMMUTATOR = ==>)")
+        p.sql("CREATE TABLE asks_of AS SELECT vquery('a', ARRAY['a'], ARRAY[embedding], 0.2) AS q FROM docs WHERE id IN (9000, 9500)")
+        for t in ("docs", "part", "parts", "asked", "asks_of"):
             p.sql(f"VACUUM ANALYZE {t}")
-        v = "'[" + ",".join(f"{np.sin(7 * j):.5f}" for j in range(32)) + "]'"
-        near = f"ORDER BY embedding <=> {v} LIMIT 10"
-        have = "embedding IS NOT NULL AND"  # (the index holds no row with a NULL vector; a scan puts those last)
-        cases = {
-            "a tenant of 10 rows": "SELECT id FROM docs WHERE {h} tenant = 7 " + near,
-            "three ids": "SELECT id FROM docs WHERE {h} id IN (4005, 4006, 4007) " + near,
-            "ids from a subquery": "SELECT id FROM docs WHERE {h} id = ANY (ARRAY(SELECT id FROM docs WHERE note = 'n3')) " + near,
-            "two columns": "SELECT id FROM docs WHERE {h} album = 7 AND tenant = 57 " + near,
-            "a join's inner side": "SELECT x.id FROM asked, LATERAL (SELECT id FROM docs WHERE {h} tenant = asked.t " + near + ") x",
-            "partitions": "SELECT id FROM parts WHERE {h} tenant = 7 " + near,
-        }
-        bad = []
+        v = "'[" + ",".join(f"{np.sin(7 * j):.5f}" for j in range(32)) + "]'::vector"
+        d = f"embedding <=> {v}"
+        near = f"ORDER BY {d} LIMIT 10"
+        ask = f"embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}], 0.5)"
+        q9 = "vquery('a', ARRAY['a'], ARRAY[(SELECT embedding FROM docs WHERE id = 9000)], 0.1)"
+        ask9 = f"embedding ==> {q9}"
         with p.connect() as c:
-            def plan(sql):
-                return "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+            def nodes(sql):
+                """The plan's nodes, all levels."""
+                out, todo = [], [c.execute("EXPLAIN (FORMAT JSON) " + sql).fetchone()[0][0]["Plan"]]
+                while todo:
+                    n = todo.pop()
+                    out.append(n)
+                    todo += n.get("Plans", [])
+                return out
+
+            def whole(ns):
+                """Bitmaps of every page: of a calipers index, with no ==> among the index quals."""
+                return [n for n in ns if n["Node Type"] == "Bitmap Index Scan" and "==>" not in n.get("Index Cond", "")]
 
             def truth(sql):
                 with c.transaction():
                     c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
-                    return sorted(r[0] for r in c.execute(sql).fetchall())
-            for name, sql in cases.items():
-                got, how = sorted(r[0] for r in c.execute(sql.format(h="")).fetchall()), plan(sql.format(h=""))
-                if got != truth(sql.format(h=have)) or not got or "Bitmap" in how or "Index Scan using" not in how:
-                    bad.append((name, len(got), how))
-            c.execute(f"PREPARE g(int) AS SELECT id FROM docs WHERE tenant = $1 {near}")
-            c.execute("SET plan_cache_mode = force_generic_plan")
-            got, how = sorted(r[0] for r in c.execute("EXECUTE g(7)").fetchall()), plan("EXECUTE g(7)")
-            if got != truth(f"SELECT id FROM docs WHERE {have} tenant = 7 {near}") or "Bitmap" in how or "Index Scan using" not in how:
-                bad.append(("a generic plan", len(got), how))
-            c.execute("RESET plan_cache_mode")
-            check("X94 (a): a filter that keeps about LIMIT rows is an ordered index scan, never a bitmap of the whole table, with a scan's rows", not bad, f"{bad}")
-            ask = f"embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}::vector], 0.5)"
+                    return c.execute(sql).fetchall()
+
+            def wrong(sql, scan_sql=None):
+                """None if the query gives a scan's distances in order (its own rows' at ties), else both."""
+                got, want = c.execute(sql).fetchall(), truth(scan_sql or sql)
+                same = len(got) == len(want) and all(abs(a[1] - b[1]) < 1e-6 for a, b in zip(got, want))
+                return None if same and got else (got[:3], want[:3], len(got), len(want))
+
+            # name: (query, whether the plan is an ordered scan of the index); {h}: only rows with a vector, for the scan
+            cases = {
+                "a tenant of 10 rows": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 {near}", True),
+                "three ids": (f"SELECT id, {d} FROM docs WHERE {{h}} id IN (4005, 4006, 4007) {near}", True),
+                "ids from a subquery": (f"SELECT id, {d} FROM docs WHERE {{h}} id = ANY (ARRAY(SELECT id FROM docs WHERE note = 'n3')) {near}", True),
+                "two columns": (f"SELECT id, {d} FROM docs WHERE {{h}} album = 7 AND tenant = 57 {near}", True),
+                "a lateral subquery": (f"SELECT x.id, x.d FROM asked, LATERAL (SELECT id, {d} AS d FROM docs WHERE {{h}} tenant = asked.t {near}) x ORDER BY x.d", True),
+                "a join": (f"SELECT id, {d} FROM docs JOIN asked ON tenant = t WHERE {{h}} true {near}", False),
+                "partitions": (f"SELECT id, {d} FROM parts WHERE {{h}} tenant = 7 {near}", True),
+                "a partial index": (f"SELECT id, {d} FROM part WHERE {{h}} tenant < 3 ORDER BY {d} LIMIT 30", False),
+                "==> on another column": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND other ==> vquery('a', ARRAY['a'], ARRAY['[1,0]'::vector], 0.5) {near}", True),
+                "NOT ==>": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND NOT ({ask9}) {near}", True),
+                "an OR whose ==> is of the row's own vector": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND (embedding ==> vquery('a', ARRAY['a'], ARRAY[embedding], 0.1) OR id % 2 = 0) {near}", True),
+                "ALL of an array": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND embedding ==> ALL (ARRAY[vquery('a', ARRAY['a'], ARRAY[{v}], 2)]) {near}", True),
+            }
             bad = []
-            for name, sql, bitmap in (("alone", f"SELECT id FROM docs WHERE {ask}", True), ("under OR", f"SELECT id FROM docs WHERE {ask} OR embedding ==> vquery('a', ARRAY['a'], ARRAY[(SELECT embedding FROM docs WHERE id = 9000)], 0.1)", True),
-                                      ("with a filter", f"SELECT id FROM docs WHERE {ask} AND album = 7", True), ("with an order", f"SELECT id FROM docs WHERE {ask} ORDER BY embedding <=> {v}", False)):
+            for name, (sql, scan) in cases.items():
+                ns = nodes(sql.format(h=""))
+                w = wrong(sql.format(h=""), sql.format(h="embedding IS NOT NULL AND"))
+                if w or whole(ns) or (scan and not any(n["Node Type"] == "Index Scan" and "Order By" in n for n in ns)):
+                    bad.append((name, w, [n["Node Type"] for n in ns]))
+            c.execute(f"PREPARE g(int) AS SELECT id, {d} FROM docs WHERE tenant = $1 {near}")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            ns, w = nodes("EXECUTE g(7)"), wrong("EXECUTE g(7)", f"SELECT id, {d} FROM docs WHERE embedding IS NOT NULL AND tenant = 7 {near}")
+            c.execute("RESET plan_cache_mode")
+            if w or whole(ns) or not any(n["Node Type"] == "Index Scan" for n in ns):
+                bad.append(("a generic plan", w, [n["Node Type"] for n in ns]))
+            check("X95 (a): a filter that keeps about LIMIT rows takes no bitmap of the whole table, and gives a scan's rows in order", not bad, f"{bad}")
+            bad = []
+            two = 1 if int(p.one("SHOW server_version_num")) >= 180000 else 2  # (Postgres 18 makes one `==> ANY (ARRAY[...])` of two under OR)
+            for name, sql, arms in (("alone", f"SELECT id, {d} FROM docs WHERE {ask}", 1), ("under OR", f"SELECT id, {d} FROM docs WHERE {ask} OR {ask9}", two),
+                                    ("under OR, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR {ask9} ORDER BY {d}", two),
+                                    ("under OR in an AND, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR (album = 0 AND {ask9}) ORDER BY {d}", 2),
+                                    ("with a filter", f"SELECT id, {d} FROM docs WHERE {ask} AND album = 7", 1), ("with an order", f"SELECT id, {d} FROM docs WHERE {ask} AND album = 7 ORDER BY {d}", 1),
+                                    ("the other way round, under OR in an AND, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR (album = 0 AND {q9} <== embedding) ORDER BY {d}", 2),
+                                    ("asked by a join, ordered", f"SELECT id, {d} FROM docs JOIN asks_of ON embedding ==> q WHERE album = 7 ORDER BY {d}", 1),
+                                    ("the other way round, ordered", f"SELECT id, {d} FROM docs WHERE {q9} <== embedding AND id > 5 ORDER BY {d}", 1)):
                 with c.transaction():
-                    c.execute("SET LOCAL enable_seqscan = off")
-                    if bitmap:
-                        c.execute("SET LOCAL enable_indexscan = off")
-                    got, how = sorted(r[0] for r in c.execute(sql).fetchall()), plan(sql)
-                if got != truth(sql) or not got or (bitmap and "Bitmap Index Scan on docs_ix" not in how):
-                    bad.append((name, len(got), how))
-            check("X94 (b): a ==> query keeps its bitmap scans, with a scan's rows", not bad, f"{bad}")
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off")
+                    ns, got = nodes(sql), sorted(c.execute(sql).fetchall())
+                found = [n for n in ns if n["Node Type"] == "Bitmap Index Scan" and n["Index Name"] == "docs_ix" and "embedding ==>" in n["Index Cond"]]
+                want = sorted(truth(sql))
+                if [r[0] for r in got] != [r[0] for r in want] or not got or len(found) != arms:
+                    bad.append((name, len(got), len(want), [(n["Node Type"], n.get("Index Cond", "")[:80]) for n in ns]))
+            check("X95 (b): a ==> query keeps its bitmap scans, with a scan's rows", not bad, f"{bad}")
+            bad = []
+            for name, where in (("a filter", "tenant = 7 AND"), ("no filter", ""), ("a ==>", f"{ask} AND")):
+                sql = f"SELECT id, {d} FROM docs WHERE {where} embedding IS NOT NULL ORDER BY {d}, embedding <=> '[1{',0' * 31}]' LIMIT 10"
+                for off in ("SELECT 1", "SET LOCAL enable_seqscan = off"):
+                    try:
+                        with c.transaction():
+                            c.execute(off)
+                            got = c.execute(sql).fetchall()
+                    except psycopg.Error as e:
+                        got = str(e)[:200]
+                    if got != truth(sql) or not got:
+                        bad.append((name, off, got))
+            check("X95 (c): an order by two distances gives a scan's rows", not bad, f"{bad}")
             with c.transaction():
                 c.execute("SET LOCAL enable_seqscan = off")
                 got = c.execute("SELECT count(*) FROM docs WHERE tenant = 7").fetchone()[0]
-            check("X94 (c): a count by a filter column with enable_seqscan off counts the rows with a NULL vector", got == 11, f"{got}")
+            check("X95 (d): a count by a filter column with enable_seqscan off counts the rows with no vector", got == 11, f"{got}")
     finally:
         p.destroy()
 
