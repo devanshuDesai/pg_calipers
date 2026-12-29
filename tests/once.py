@@ -3215,6 +3215,9 @@ def t_x7_every_row_disagrees():
         c.execute("SELECT calipers_rebuild('t_ix'::regclass)")
     took = time.time() - t0
     log = n.log()[log0:]
+    while "whose vector did not match" not in log and time.time() - t0 < took + 10:  # (the worker logs its counts after its cache is there to use)
+        time.sleep(0.1)
+        log = n.log()[log0:]
     warned = log.count("has not the vector its index entry was made from")
     counted = f"{rows} whose vector did not match" in log
     bad = 0
@@ -15555,6 +15558,8 @@ def t_x98_words_and_faces():
             c.execute("SET bitbm25.enable_index_probe = on")
             got = {r[0] for r in c.execute("SELECT id FROM photos WHERE caption ==> 'w20' AND NOT " + face("p0")).fetchall()}
             want = {i for i, (said, who, _) in photos.items() if "w20" in said and 0 not in who}
+            if got and got != want:
+                bad.append(("NOT with index probes on", len(got), len(want)))  # (its known fault gives no row at all: anything else is new)
             print(f"NOTE  X98: words AND NOT a face, bitbm25.enable_index_probe on: {'right' if got == want else f'WRONG, a fault of pg_bitbm25: {len(got)} rows of {len(want)}'}", flush=True)
             c.execute("DELETE FROM photos WHERE id % 11 = 0")
             for i in [i for i in photos if i % 11 == 0]:
@@ -15564,7 +15569,9 @@ def t_x98_words_and_faces():
                     c.execute("UPDATE photos SET caption = %s, faces = %s::vector[], scene = %s::vector WHERE id = %s", (lambda r: (*r[1:], r[0]))(photo(i)))
             for i in range(30_000, 30_300):
                 c.execute("INSERT INTO photos VALUES (%s, %s, %s::vector[], %s::vector)", photo(i))
+            other = bad
             bad, ranked2 = look("after writes")
+            bad += other
             c.execute("REINDEX TABLE photos")
             c.execute("VACUUM ANALYZE photos")
             again, ranked3 = look("after REINDEX")
@@ -15586,6 +15593,7 @@ def t_x99_sets_and_hidden_rows():
         rng = np.random.default_rng(99)
         lit = lambda v: "[" + ",".join(f"{x:.4f}" for x in v) + "]"
         members = lambda vs: "{" + ",".join('"' + lit(v) + '"' for v in vs) + "}"
+        pg18 = int(p.one("SHOW server_version_num")) >= 180000  # (Postgres 17 has no hook to print an index's own lines in EXPLAIN: there the time alone)
         with p.connect() as c:
             c.execute("CREATE TABLE docs (id int, tenant int, v halfvec(32)[])")
             with c.cursor().copy("COPY docs FROM STDIN") as cp:
@@ -15607,8 +15615,8 @@ def t_x99_sets_and_hidden_rows():
                 took = time.time() - t0
                 scan = plan.get("Plans", [{}])[0]
                 searches = [v for k, v in scan.items() if k == "Calipers Searches"]
-                ok = len(rows) == 10 and [r[1] for r in rows] == sorted(r[1] for r in rows) and "Index" in str(scan.get("Node Type")) and all(r[0] % 97 and r[0] % 5 == 3 for r in rows)
-                check(f"X99 {name}: a search for more rows than there are, with rows deleted, is a few searches", ok and took < 5 and len(searches) == 1 and searches[0] <= 12 * vectors,
+                ok = len(rows) == len({r[0] for r in rows}) == 10 and [r[1] for r in rows] == sorted(r[1] for r in rows) and "Index" in str(scan.get("Node Type")) and all(r[0] % 97 and r[0] % 5 == 3 for r in rows)
+                check(f"X99 {name}: a search for more rows than there are, with rows deleted, is a few searches", ok and took < 5 and (not pg18 or len(searches) == 1 and searches[0] <= 12 * vectors),
                       f"{len(rows)} rows, {took:.2f} s, searches {searches}, {[(k, v) for k, v in scan.items() if 'alipers' in k][:6]}, {str(scan)[:200]}")
     finally:
         p.destroy()

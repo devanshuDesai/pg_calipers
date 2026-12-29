@@ -422,6 +422,12 @@ def is_exact(mode):
     return mode["name"] in ("exact", "exact_r1")
 
 
+def every_list(P, mode):
+    """Whether a search in this mode reads every list, and so is exact: calipers.recall over sets too, as no recall is measured for them
+    (not with calipers.maxsim_depth, which ends a MaxSim scan early)."""
+    return is_exact(mode) or bool(P.get("sets")) and mode["name"] == "recall" and not mode.get("depth")
+
+
 def script(P, spec, mode):
     """The statements of one check, in order: dicts with c (connection A or W), sql, role and j (which
     sub-query: a LATERAL's query vector, a prepared statement's execution)."""
@@ -693,9 +699,9 @@ def known_class(spec, mode, r):
         # (an approximate scan under LIMIT ... WITH TIES that leaves out a row is the same loss of recall)
         m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
-    if mode.get("depth") and errs and all(short(e) for e in errs):
+    if mode.get("depth") and not r.get("bitmap") and errs and all(short(e) for e in errs):
         return "K5 (allowed, README) calipers.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
-    if not is_exact(mode) and not r.get("bitmap") and errs and all(short(e) for e in errs):
+    if r.get("approximate") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
             return "K1 no LIMIT reaches an approximate scan (cursor, Incremental Sort): fewer rows than qualify"
         return "K4 approximate scan under a LIMIT returns fewer rows than qualify"
@@ -870,7 +876,7 @@ class Case:
         for _ in range(rng.choice([1, 2, 3, 4])):
             kind = rng.choices(names, weights)[0]
             for sql in self.change_sql(rng, kind):
-                self.ex(sql, expect_error=(kind in ("reindex",)))
+                self.ex(sql)
 
     def open_b(self, rng):
         """B's open transaction, through the batch's queries: copies of the hot vectors, and updates and
@@ -1234,7 +1240,7 @@ class Case:
                 idx = [(r[0], dm.get(r[0])) for r in idx]
                 ora = [(r[0], dm.get(r[0])) for r in ora]
             elif spec["form"] == "window":
-                extra = window_errors(idx, ora, spec["window"]["fn"], is_exact(mode))
+                extra = window_errors(idx, ora, spec["window"]["fn"], every_list(self.P, mode))
                 idx = [(i, d) for i, d, _ in idx]
                 ora = [(i, d) for i, d, _ in ora]
             ids = sorted({i for i, _ in idx})
@@ -1244,7 +1250,7 @@ class Case:
             # where Postgres first weighs the generic plan, so the run can take another plan than the
             # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule)
             bitmap = bool(out["bitmap"].get(j)) and spec["form"] != "prep_auto"
-            errs, recall = judge(idx, ora, rc, sub, is_exact(mode) or bitmap)
+            errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap)
             errs += extra
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
@@ -1252,7 +1258,7 @@ class Case:
                     want = [allrows[jj - 1]] if 0 < jj <= len(allrows) else []
                     if rows != want:
                         errs.append(f"FETCH ABSOLUTE {jj} gave {rows}, the forward fetches gave {want}")
-            res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": recall, "bitmap": bitmap,
+            res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": recall, "bitmap": bitmap, "approximate": not (every_list(self.P, mode) or bitmap),
                         "observed": fmt_rows(idx, 20), "expected": fmt_rows(ora, 20)})
         return res
 
@@ -1323,7 +1329,7 @@ class Run:
         self.seed = seed
         self.minutes = minutes
         self.preload = preload
-        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "approximate": 0, "skipped_plan": 0, "fail": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
+        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "approximate": 0, "skipped_plan": 0, "fail": 0, "wrong": 0, "short": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
         self.qkinds = defaultdict(int)
         self.skip_examples = defaultdict(list)
         self.known = defaultdict(int)
@@ -1338,7 +1344,7 @@ class Run:
         print("NOTE", *a, flush=True)
 
     def note_dml_error(self, case, sql, msg):
-        expected = any(x in msg for x in ("longer than", "lock timeout", "current transaction is aborted", "could not serialize",
+        expected = any(x in msg for x in ("lock timeout", "current transaction is aborted", "could not serialize",
                                                 "an inner-product index admits rows up to"))
         self.dml_errors.append({"seed": case.P["seed"], "sql": sql[:400], "error": msg, "expected": expected})
         print(f"DML ERROR ({'expected' if expected else 'UNEXPECTED'}) seed {case.P['seed']}: {msg} :: {sql[:160]}", flush=True)
@@ -1365,7 +1371,7 @@ class Run:
                 self.notes.append(f"both errored: seed {case.P['seed']} {key}: {r.get('errors')}")
                 continue
             st["comparisons"] += 1
-            st["approximate"] += not is_exact(mode)
+            st["approximate"] += bool(r.get("approximate"))
             if r.get("recall") is not None:
                 st["recall_sum"] += r["recall"]
                 st["recall_n"] += 1
@@ -1377,6 +1383,8 @@ class Run:
                     self.known[kc] += 1
                     continue
                 st["fail"] += 1
+                # (counted for each comparison: only the first failure of a check is saved)
+                st["short" if (kc or "")[:3] in ("K1 ", "K4 ", "K5 ") else "wrong"] += 1
                 if kc:
                     st["known_fail"] = st.get("known_fail", 0) + 1
                     self.known[kc] += 1
@@ -1819,14 +1827,19 @@ def main():
             total = lambda what: sum(st.get(what, 0) for st in run.stats.values())
             # What ends a run with an error: a wrong answer, a crash, an alarm in the server's log, a change that the server refused
             # and should not have, a check that only errors answered, a case the fuzzer broke off, and a run that compared nothing.
-            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (README), but only as the rare thing it is.
-            short = sum(n for k, n in run.known.items() if k[:3] in ("K1 ", "K4 ", "K5 "))
-            wrong = [f for f in run.failures if (f.get("kind") or "")[:3] not in ("K1 ", "K4 ", "K5 ")]
+            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (README), but only as the rare thing it
+            # is: one in 200 of all, and of each form of query one in 20, with three more for chance.
+            forms = defaultdict(lambda: [0, 0])
+            for key, st in run.stats.items():
+                forms[key.split("|")[0]][0] += st["short"]
+                forms[key.split("|")[0]][1] += st["comparisons"]
+            short, wrong = total("short"), total("wrong") + sum(1 for f in run.failures if f["kind"] in ("crash", "server log"))
+            often = {k: v for k, v in forms.items() if v[0] > 3 + v[1] * 0.05}
             broken = [c for c in run.cases if "error" in c]
             refused = [e for e in run.dml_errors if not e["expected"]]
-            print(f"{len(run.cases)} cases, {total('comparisons')} comparisons ({total('approximate')} approximate, {short} of them short), {len(wrong)} failures, "
+            print(f"{len(run.cases)} cases, {total('comparisons')} comparisons ({total('approximate')} approximate, {short} short, too often in {often}), {wrong} failures, "
                   f"{total('both_error')} checks answered by errors alone, changes refused: {[e['error'] for e in refused][:5]}, cases broken off: {[c['error'][:200] for c in broken]}")
-            if wrong or broken or refused or total("both_error") or total("comparisons") < 100 or short > 3 + total("approximate") * 0.005:
+            if wrong or often or broken or refused or total("both_error") or total("comparisons") < 100 or short > 3 + total("approximate") * 0.005:
                 sys.exit(1)
         elif a.cmd == "minimize":
             minimize(a.file, a.minutes)
