@@ -6,6 +6,8 @@ Clusters are throwaway, under /root/vecbench/once-*, on localhost ports 28971 to
 pg-F build, and are removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
+       .venv/bin/python -I tests/once.py --part 2/6   the second of six parts of all of them, which do not depend on each other
+(.github/workflows/tests.yml shows what a machine needs for them: ONCE_BIN, ONCE_BOTH, ONCE_DATA and a user vecbench.)
 """
 import json, mmap, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
@@ -197,8 +199,18 @@ _cohere = {}
 
 
 def cohere(n):
-    """Cohere rows (768 d): the 100k set, or the 1M one for more."""
+    """Cohere rows (768 d): the 100k set, or the 1M one for more. Without the 1M set (tests/data.py makes only the other), the rows
+    past 100,000 are each the direction between two of the 100k, no pair twice."""
     name = "cohere-100k" if n <= 100_000 else "cohere-1m"
+    if n > 100_000 and not (DATA / name / "base.f32").exists():
+        if len(_cohere.get("mixed", ())) < n:
+            base = cohere(100_000)
+            out = np.empty((n, 768), dtype=np.float32)
+            for k in range(0, n, 100_000):  # (each block pairs row i with row i + 7,919 k)
+                part = base if k == 0 else base + np.roll(base, -7919 * (k // 100_000), axis=0)
+                out[k:k + 100_000] = (part / np.linalg.norm(part, axis=1, keepdims=True))[:n - k]
+            _cohere["mixed"] = out
+        return _cohere["mixed"][:n]
     if name not in _cohere:
         meta = {"cohere-100k": 100_000, "cohere-1m": 1_000_000}[name]
         _cohere[name] = np.memmap(DATA / name / "base.f32", dtype=np.float32, mode="r", shape=(meta, 768))
@@ -14326,6 +14338,12 @@ def t_x91_shards():
             s.destroy()
 
 
+def has_both(b):
+    """Has the install whose programs are in b both pg_bitbm25 and pg_calipers?"""
+    share = Path(run([b / "pg_config", "--sharedir"]).stdout.strip()) if (b / "pg_config").exists() else b
+    return all((share / f"extension/{e}.control").exists() for e in ("pg_bitbm25", "pg_calipers"))
+
+
 def t_x92_hybrid():
     """X92: docs/hybrid.md, run as written, with pg_bitbm25 beside pg_calipers (ONCE_BOTH names the bin directory of a Postgres that has
     both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) The fused search gives what this test
@@ -14333,7 +14351,7 @@ def t_x92_hybrid():
     sessions insert, delete and change both columns, the server is killed; after its recovery no acknowledged row is lost, each index
     agrees with the table, and (c) so does a standby made after it, which then follows more writes and a REINDEX CONCURRENTLY of both."""
     both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
-    if not all((both.parent / f"share/postgresql/extension/{e}.control").exists() for e in ("pg_bitbm25", "pg_calipers")):
+    if not has_both(both):
         return skip("X92", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
     text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
     block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
@@ -15410,8 +15428,20 @@ def t_x97_names_from_a_table():
             except psycopg.Error as e:
                 denied = str(e).split("\n")[0]
             c.execute("RESET ROLE")
-            check("X97 (b): a changed dictionary is read again, and a role that may not read it is refused", steps == ["[1,0,0]"] * 2 + ["[0.5,0.5,0]"] * 2 and seen[0] == "[0.5,0.5,0]" and seen[-1] == "[0,0.5,0.5]" and "permission denied" in denied,
-                  f"{steps}; {[seen[0], seen[-1]]}; {denied}")
+            c.execute("""CREATE FUNCTION undone() RETURNS text[] LANGUAGE plpgsql AS $$ DECLARE got text[]; q vquery; BEGIN
+                FOR i IN 1..3 LOOP
+                    BEGIN
+                        IF i = 2 THEN UPDATE people SET embedding = '[1,1,1]' WHERE name = 'ann'; END IF;
+                        q := vquery('ann', 'people', 0.2);
+                        got := got || (q.vectors[1])::text;
+                        IF i = 2 THEN RAISE division_by_zero; END IF;
+                    EXCEPTION WHEN division_by_zero THEN NULL;
+                    END;
+                END LOOP;
+                RETURN got; END $$""")
+            undone = c.execute("SELECT undone()").fetchone()[0]
+            check("X97 (b): a changed dictionary is read again, also after a rollback to a savepoint, and a role that may not read it is refused", undone == ["[0,0.5,0.5]", "[1,1,1]", "[0,0.5,0.5]"] and steps == ["[1,0,0]"] * 2 + ["[0.5,0.5,0]"] * 2 and seen[0] == "[0.5,0.5,0]" and seen[-1] == "[0,0.5,0.5]" and "permission denied" in denied,
+                  f"{steps}; {[seen[0], seen[-1]]}; {undone}; {denied}")
         if not p.one("SELECT count(*) FROM pg_available_extension_versions WHERE name = 'pg_calipers' AND version = '0.6.0'"):
             return skip("X97 (c)", "no script of pg_calipers 0.6.0 in this install")
         made = {}
@@ -15430,10 +15460,105 @@ def t_x97_names_from_a_table():
         p.destroy()
 
 
+def t_x98_words_and_faces():
+    """X98: one query over the words and the faces of a photo, with pg_bitbm25 beside pg_calipers (ONCE_BOTH; skipped without one). 30,000
+    photos of 6 words and 1 to 3 faces; the truth is worked out here. (a) Words AND faces, words OR faces: one scan reads both indexes,
+    and the rows are right; counted, ranked by the words' score, and over the nearest scenes, the answers are right too, whatever the
+    plan. (b) The same after deletes, updates and inserts that no fold has seen, and after a REINDEX of both. (c) A ranked search with a
+    face of 1 photo in 8 does not make a list of all photos with that face (0.6.0 did, for want of an estimate). (AND NOT of a face runs
+    with bitbm25.enable_index_probe off: pg_bitbm25 0.1.1 drops the NOT of a condition another index answers, and gives wrong rows.)"""
+    both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
+    if not has_both(both):
+        return skip("X98", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
+    rng = np.random.default_rng(98)
+    people = rng.normal(size=(200, 32))
+    words = [f"w{i}" for i in range(300)]
+    zipf = lambda n: (lambda w: w / w.sum())(1 / np.arange(1, n + 1) ** 0.8)
+    pw, pp = zipf(300), zipf(200)
+    lit = lambda v: "[" + ",".join(f"{x:.4f}" for x in v) + "]"
+    photos = {}
+
+    def photo(i):
+        who = [int(k) for k in rng.choice(200, size=rng.integers(1, 4), p=pp, replace=False)]
+        said = [words[k] for k in rng.choice(300, size=6, p=pw, replace=False)]
+        scene = rng.normal(size=32)
+        photos[i] = (set(said), set(who), scene)
+        return i, " ".join(said), "{" + ",".join('"' + lit(people[k] + rng.normal(size=32) * 0.05) + '"' for k in who) + "}", lit(scene)
+
+    p = Node("both", 28983, bin=both).init().start()
+    try:
+        with p.connect() as c:
+            for sql in ("CREATE EXTENSION vector", "CREATE EXTENSION pg_calipers", "CREATE EXTENSION pg_bitbm25", "CREATE TABLE people (name text PRIMARY KEY, embedding vector(32))",
+                        "CREATE TABLE photos (id int PRIMARY KEY, caption text, faces vector(32)[], scene vector(32))"):
+                c.execute(sql)
+            for k, v in enumerate(people):
+                c.execute("INSERT INTO people VALUES (%s, %s::vector)", (f"p{k}", lit(v)))
+            with c.cursor().copy("COPY photos FROM STDIN") as cp:
+                for i in range(30_000):
+                    cp.write_row(photo(i))
+            for sql in ("CREATE INDEX photos_words ON photos USING bitbm25 (caption)", "CREATE INDEX photos_faces ON photos USING calipers (faces vector_set_cosine_ops)",
+                        "CREATE INDEX photos_scene ON photos USING calipers (scene vector_cosine_ops)", "VACUUM ANALYZE photos"):
+                c.execute(sql)
+            face = lambda text: f"faces ==> vquery('{text}', 'people', 0.1)"
+            q = rng.normal(size=32)
+            cos = lambda s: 1 - float(np.dot(s, q) / np.linalg.norm(s) / np.linalg.norm(q))
+
+            def look(when):
+                bad = []
+                truth = lambda f: {i for i, (said, who, _) in photos.items() if f(said, who)}
+                for name, cond, f, one in (("rare AND rare", "caption ==> 'w50' AND " + face("p9"), lambda s, w: "w50" in s and 9 in w, True),
+                                           ("AND, of queries", "caption ==> 'w3 AND NOT w1' AND " + face("p1 AND p2"), lambda s, w: "w3" in s and "w1" not in s and {1, 2} <= w, True),
+                                           ("OR", "caption ==> 'w200 AND w7' OR " + face("p150"), lambda s, w: {"w200", "w7"} <= s or 150 in w, True),
+                                           ("common AND common", "caption ==> 'w0' AND " + face("p0"), lambda s, w: "w0" in s and 0 in w, False),
+                                           ("AND NOT", "caption ==> 'w20' AND NOT " + face("p0"), lambda s, w: "w20" in s and 0 not in w, False)):
+                    c.execute(f"SET bitbm25.enable_index_probe = {'off' if name == 'AND NOT' else 'on'}")
+                    want = truth(f)
+                    got = [r[0] for r in c.execute(f"SELECT id FROM photos WHERE {cond}").fetchall()]
+                    count = c.execute(f"SELECT count(*) FROM photos WHERE {cond}").fetchone()[0]
+                    near = [r[0] for r in c.execute(f"SELECT id FROM photos WHERE {cond} ORDER BY scene <=> '{lit(q)}' LIMIT 10").fetchall()]
+                    plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM photos WHERE {cond}").fetchall())
+                    nearest = sorted(cos(photos[i][2]) for i in want)[:10]
+                    if set(got) != want or len(got) != len(want) or count != len(want) or not want or not set(near) <= want or any(abs(cos(photos[i][2]) - d) > 1e-3 for i, d in zip(near, nearest)) \
+                            or len(near) != min(10, len(want)) or (one and not ("photos_words" in plan and "photos_faces" in plan)):
+                        bad.append((when, name, len(got), count, len(want), near[:3], plan if one else ""))
+                c.execute("RESET bitbm25.enable_index_probe")
+                want = truth(lambda s, w: ("w2" in s or "w5" in s) and 0 in w)
+                cond = "caption ==> 'w2 OR w5' AND " + face("p0")
+                sql = f"SELECT id, bitbm25.score(ctid) AS s FROM photos WHERE {cond} ORDER BY s DESC, id LIMIT 10"
+                got = c.execute(sql).fetchall()
+                every = c.execute("SELECT id, bitbm25.score(ctid) AS s FROM photos WHERE caption ==> 'w2 OR w5' ORDER BY s DESC, id").fetchall()
+                top = [r for r in every if r[0] in want][:10]
+                if [r[0] for r in got] != [r[0] for r in top]:
+                    bad.append((when, "ranked", got, top))
+                return bad, "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+
+            bad, ranked = look("built")
+            check("X98 (a): words with faces: one scan of both indexes, and right answers", not bad, f"{bad[:3]}")
+            c.execute("DELETE FROM photos WHERE id % 11 = 0")
+            for i in [i for i in photos if i % 11 == 0]:
+                del photos[i]
+            for i in range(1, 30_000, 97):
+                if i in photos:
+                    c.execute("UPDATE photos SET caption = %s, faces = %s::vector[], scene = %s::vector WHERE id = %s", (lambda r: (*r[1:], r[0]))(photo(i)))
+            for i in range(30_000, 30_300):
+                c.execute("INSERT INTO photos VALUES (%s, %s, %s::vector[], %s::vector)", photo(i))
+            bad = look("after writes")[0]
+            c.execute("REINDEX TABLE photos")
+            c.execute("VACUUM ANALYZE photos")
+            bad += look("after REINDEX")[0]
+            check("X98 (b): the same after writes, and after a REINDEX", not bad, f"{bad[:3]}")
+            check("X98 (c): a ranked search checks its own rows for a common face, and does not list all of that face's", "photos_words" in ranked and "photos_faces" not in ranked, ranked)
+    finally:
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(TESTS)
+    if want[0] == "--part":
+        part, parts = map(int, want[1].split("/"))
+        want = list(TESTS)[part - 1::parts]
     for name in want:
         t0 = time.time()
         try:

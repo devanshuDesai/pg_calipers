@@ -1,0 +1,148 @@
+# The whole test suite on Postgres 17 and 18, with pg_bitbm25 beside pg_calipers for the tests of both: tests/once.py in six parts
+# that run at the same time, sql/check.sql, and ten minutes of tests/fuzz.py.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  BITBM25: 7ddabb9afda2339ecc25063ee4dabdd59acc078f
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: devanshuDesai/bitbm25
+          ref: ${{ env.BITBM25 }}
+          path: bitbm25
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+        with:
+          pg: ${{ matrix.pg }}
+          dev: true
+      - name: Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          rustup default 1.100.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-pgrx
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            bitbm25/target
+          key: build-${{ matrix.pg }}-${{ env.BITBM25 }}-${{ hashFiles('Cargo.lock', 'vendor/**') }}
+          restore-keys: build-${{ matrix.pg }}-${{ env.BITBM25 }}-
+      - name: cargo-pgrx
+        run: |
+          cargo pgrx --version | grep -qx 'cargo-pgrx 0.20.1' || cargo install --locked --force cargo-pgrx --version 0.20.1
+          cargo pgrx init --pg${{ matrix.pg }} /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      - name: pg_calipers
+        run: cargo pgrx package --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config --no-default-features --features pg${{ matrix.pg }} --out-dir "$PWD/tree"
+      - name: pg_bitbm25
+        working-directory: bitbm25/pg
+        run: cargo pgrx package --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config --no-default-features --features pg${{ matrix.pg }} --out-dir "$GITHUB_WORKSPACE/tree"
+      - name: Pack
+        run: tar -C tree --owner=0 --group=0 -czf extensions.tar.gz usr
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extensions-${{ matrix.pg }}
+          path: extensions.tar.gz
+
+  data:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: vectors-${{ hashFiles('tests/data.py') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv venv && venv/bin/pip install -q numpy pyarrow
+          venv/bin/python tests/data.py data
+
+  once:
+    needs: [build, data]
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+        part: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BIN: /usr/lib/postgresql/${{ matrix.pg }}/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+        with:
+          pg: ${{ matrix.pg }}
+          extensions: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: vectors-${{ hashFiles('tests/data.py') }}
+          fail-on-cache-miss: true
+      - name: tests/once.py --part ${{ matrix.part }}/6
+        run: |
+          sudo env ONCE_BIN=$BIN ONCE_BOTH=$BIN ONCE_PREV=/opt/previous$BIN ONCE_ROOT=/opt/once ONCE_DATA="$PWD/data" ONCE_KEEP_LOGS=/opt/once/logs \
+            venv/bin/python -B tests/once.py --part ${{ matrix.part }}/6
+      - if: failure()
+        run: sudo tar -C /opt/once -czf logs.tar.gz logs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.pg }}-${{ matrix.part }}
+          path: logs.tar.gz
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BIN: /usr/lib/postgresql/${{ matrix.pg }}/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/postgres
+        with:
+          pg: ${{ matrix.pg }}
+          extensions: true
+      - run: sudo tests/check.sh $BIN /opt/once/check
+      - name: Ten minutes of tests/fuzz.py, from a seed of this run's own
+        run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/opt/once venv/bin/python -B tests/fuzz.py run --minutes 10 --seed ${{ github.run_id }} --out /opt/once/fuzz
+      - if: failure()
+        run: sudo tar -C /opt/once -czf fuzz.tar.gz fuzz
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.pg }}
+          path: fuzz.tar.gz
+          if-no-files-found: ignore
