@@ -317,7 +317,7 @@ def big():
     design's 500,000 would take 2.2 GB of the 2.5 GB this work may use; at 300,000 the model is a larger share of
     the pages, so the bound is harder to meet, not easier.)"""
     if "node" not in _big:
-        n = Node("big", 28974).init().start()
+        n = Node("big", 28957).init().start()  # (a port of its own: this node runs on beside the later tests)
         extensions(n)
         load(n, n=int(os.environ.get("ONCE_BIG_ROWS", "300000")))
         n.sql("CREATE INDEX items_id ON items (id)")
@@ -12034,8 +12034,7 @@ def t_x75_device_fails_writeback():
             made = bool(loop) and sh("mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E", "lazy_itable_init=1", loop).returncode == 0 \
                 and sh("mount", loop, str(mnt)).returncode == 0
         if not made:
-            record("X75: a device that fails its writes at writeback (skipped: no loop device or mount here)", True, f"skipped: {steps}")
-            return
+            return skip("X75", f"no loop device or mount here: {steps}")
         shutil.chown(mnt, "vecbench")
         os.chmod(mnt, 0o700)
         n = Node("lt75", 28955).init(conf=f"calipers.cache_dir = '{mnt}'").start()
@@ -14235,9 +14234,8 @@ def t_x90_recall_target_ip():
     n = Node("ip90", 28989).init().start()
     extensions(n)
     n_rows, nq = 100_000, 200
-    base = np.array(cohere(n_rows + nq), dtype=np.float32)
-    base /= np.linalg.norm(base, axis=1, keepdims=True)
-    rows, qs = base[:n_rows], base[n_rows:]
+    unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
+    rows, qs = unit(np.array(cohere(n_rows), dtype=np.float32)), unit(queries(nq))
     uneven = rows * np.random.default_rng(90).lognormal(0.0, 0.3, n_rows).astype(np.float32)[:, None]
     sql = "SELECT id FROM %s ORDER BY embedding <#> %%s LIMIT 10"
     for what, vectors, table in (("(a) lengths spread by 30%", uneven, "a90"), ("(b) one length", rows, "b90")):
@@ -15462,11 +15460,12 @@ def t_x97_names_from_a_table():
 
 def t_x98_words_and_faces():
     """X98: one query over the words and the faces of a photo, with pg_bitbm25 beside pg_calipers (ONCE_BOTH; skipped without one). 30,000
-    photos of 6 words and 1 to 3 faces; the truth is worked out here. (a) Words AND faces, words OR faces: one scan reads both indexes,
+    photos of 6 words and 1 to 3 faces; the truth is worked out here. (a) Words AND faces, words OR faces: the plan reads both indexes,
     and the rows are right; counted, ranked by the words' score, and over the nearest scenes, the answers are right too, whatever the
-    plan. (b) The same after deletes, updates and inserts that no fold has seen, and after a REINDEX of both. (c) A ranked search with a
-    face of 1 photo in 8 does not make a list of all photos with that face (0.6.0 did, for want of an estimate). (AND NOT of a face runs
-    with bitbm25.enable_index_probe off: pg_bitbm25 0.1.1 drops the NOT of a condition another index answers, and gives wrong rows.)"""
+    plan; so is a NOT within the faces' query. (b) The same after deletes, updates and inserts that no fold has seen, and after a REINDEX of both. (c) A ranked search with a
+    face of 1 photo in 5 does not make a list of all photos with that face (0.6.0 did, for want of an estimate). (AND NOT of a face runs
+    with bitbm25.enable_index_probe off: pg_bitbm25 0.1.1 drops the NOT of a condition another index answers, and gives wrong rows. A NOTE
+    says whether the one here still does.)"""
     both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
     if not has_both(both):
         return skip("X98", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
@@ -15481,7 +15480,7 @@ def t_x98_words_and_faces():
     def photo(i):
         who = [int(k) for k in rng.choice(200, size=rng.integers(1, 4), p=pp, replace=False)]
         said = [words[k] for k in rng.choice(300, size=6, p=pw, replace=False)]
-        scene = rng.normal(size=32)
+        scene = np.round(rng.normal(size=32), 4)  # (as `lit` writes it, so that the order by distance here is the server's)
         photos[i] = (set(said), set(who), scene)
         return i, " ".join(said), "{" + ",".join('"' + lit(people[k] + rng.normal(size=32) * 0.05) + '"' for k in who) + "}", lit(scene)
 
@@ -15500,7 +15499,7 @@ def t_x98_words_and_faces():
                         "CREATE INDEX photos_scene ON photos USING calipers (scene vector_cosine_ops)", "VACUUM ANALYZE photos"):
                 c.execute(sql)
             face = lambda text: f"faces ==> vquery('{text}', 'people', 0.1)"
-            q = rng.normal(size=32)
+            q = np.round(rng.normal(size=32), 4)
             cos = lambda s: 1 - float(np.dot(s, q) / np.linalg.norm(s) / np.linalg.norm(q))
 
             def look(when):
@@ -15508,6 +15507,7 @@ def t_x98_words_and_faces():
                 truth = lambda f: {i for i, (said, who, _) in photos.items() if f(said, who)}
                 for name, cond, f, one in (("rare AND rare", "caption ==> 'w50' AND " + face("p9"), lambda s, w: "w50" in s and 9 in w, True),
                                            ("AND, of queries", "caption ==> 'w3 AND NOT w1' AND " + face("p1 AND p2"), lambda s, w: "w3" in s and "w1" not in s and {1, 2} <= w, True),
+                                           ("NOT among the faces", "caption ==> 'w3' AND " + face("p1 AND NOT p2"), lambda s, w: "w3" in s and 1 in w and 2 not in w, False),
                                            ("OR", "caption ==> 'w200 AND w7' OR " + face("p150"), lambda s, w: {"w200", "w7"} <= s or 150 in w, True),
                                            ("common AND common", "caption ==> 'w0' AND " + face("p0"), lambda s, w: "w0" in s and 0 in w, False),
                                            ("AND NOT", "caption ==> 'w20' AND NOT " + face("p0"), lambda s, w: "w20" in s and 0 not in w, False)):
@@ -15517,9 +15517,8 @@ def t_x98_words_and_faces():
                     count = c.execute(f"SELECT count(*) FROM photos WHERE {cond}").fetchone()[0]
                     near = [r[0] for r in c.execute(f"SELECT id FROM photos WHERE {cond} ORDER BY scene <=> '{lit(q)}' LIMIT 10").fetchall()]
                     plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM photos WHERE {cond}").fetchall())
-                    nearest = sorted(cos(photos[i][2]) for i in want)[:10]
-                    if set(got) != want or len(got) != len(want) or count != len(want) or not want or not set(near) <= want or any(abs(cos(photos[i][2]) - d) > 1e-3 for i, d in zip(near, nearest)) \
-                            or len(near) != min(10, len(want)) or (one and not ("photos_words" in plan and "photos_faces" in plan)):
+                    nearest = sorted(want, key=lambda i: cos(photos[i][2]))[:10]
+                    if set(got) != want or len(got) != len(want) or count != len(want) or not want or near != nearest or (one and not ("photos_words" in plan and "photos_faces" in plan)):
                         bad.append((when, name, len(got), count, len(want), near[:3], plan if one else ""))
                 c.execute("RESET bitbm25.enable_index_probe")
                 want = truth(lambda s, w: ("w2" in s or "w5" in s) and 0 in w)
@@ -15528,12 +15527,16 @@ def t_x98_words_and_faces():
                 got = c.execute(sql).fetchall()
                 every = c.execute("SELECT id, bitbm25.score(ctid) AS s FROM photos WHERE caption ==> 'w2 OR w5' ORDER BY s DESC, id").fetchall()
                 top = [r for r in every if r[0] in want][:10]
-                if [r[0] for r in got] != [r[0] for r in top]:
+                if [r[0] for r in got] != [r[0] for r in top] or len(got) != 10:
                     bad.append((when, "ranked", got, top))
                 return bad, "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
 
             bad, ranked = look("built")
-            check("X98 (a): words with faces: one scan of both indexes, and right answers", not bad, f"{bad[:3]}")
+            check("X98 (a): words with faces: a plan that reads both indexes, and right answers", not bad, f"{bad[:3]}")
+            c.execute("SET bitbm25.enable_index_probe = on")
+            got = {r[0] for r in c.execute("SELECT id FROM photos WHERE caption ==> 'w20' AND NOT " + face("p0")).fetchall()}
+            want = {i for i, (said, who, _) in photos.items() if "w20" in said and 0 not in who}
+            print(f"NOTE  X98: words AND NOT a face, bitbm25.enable_index_probe on: {'right' if got == want else f'WRONG, a fault of pg_bitbm25: {len(got)} rows of {len(want)}'}", flush=True)
             c.execute("DELETE FROM photos WHERE id % 11 = 0")
             for i in [i for i in photos if i % 11 == 0]:
                 del photos[i]
@@ -15542,12 +15545,13 @@ def t_x98_words_and_faces():
                     c.execute("UPDATE photos SET caption = %s, faces = %s::vector[], scene = %s::vector WHERE id = %s", (lambda r: (*r[1:], r[0]))(photo(i)))
             for i in range(30_000, 30_300):
                 c.execute("INSERT INTO photos VALUES (%s, %s, %s::vector[], %s::vector)", photo(i))
-            bad = look("after writes")[0]
+            bad, ranked2 = look("after writes")
             c.execute("REINDEX TABLE photos")
             c.execute("VACUUM ANALYZE photos")
-            bad += look("after REINDEX")[0]
+            again, ranked3 = look("after REINDEX")
+            bad += again
             check("X98 (b): the same after writes, and after a REINDEX", not bad, f"{bad[:3]}")
-            check("X98 (c): a ranked search checks its own rows for a common face, and does not list all of that face's", "photos_words" in ranked and "photos_faces" not in ranked, ranked)
+            check("X98 (c): a ranked search checks its own rows for a common face, and does not list all of that face's", all("photos_words" in r and "photos_faces" not in r for r in (ranked, ranked2, ranked3)), f"{ranked}; {ranked2}; {ranked3}")
     finally:
         p.destroy()
 
@@ -15573,4 +15577,8 @@ if __name__ == "__main__":
         node.destroy()
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed" + (f", {len(skipped)} skipped" if skipped else ""))
-    sys.exit(1 if failed else 0)
+    # (ONCE_SKIPS: the tests this run may skip, by name. With it set, another skip fails the run, so that a machine that lacks
+    # something a test needs does not look like one where the test passed.)
+    if (may := os.environ.get("ONCE_SKIPS")) is not None and (lost := [test for test, _ in skipped if test not in may.split(",")]):
+        sys.exit(f"skipped, and not in ONCE_SKIPS: {lost}")
+    sys.exit(1 if failed or not results else 0)

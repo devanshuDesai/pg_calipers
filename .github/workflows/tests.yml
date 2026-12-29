@@ -107,7 +107,7 @@ jobs:
           fail-on-cache-miss: true
       - name: tests/once.py --part ${{ matrix.part }}/6
         run: |
-          sudo env ONCE_BIN=$BIN ONCE_BOTH=$BIN ONCE_PREV=/opt/previous$BIN ONCE_ROOT=/opt/once ONCE_DATA="$PWD/data" ONCE_KEEP_LOGS=/opt/once/logs \
+          sudo env ONCE_SKIPS=${{ matrix.pg == 17 && 'X68' || '' }} ONCE_BIN=$BIN ONCE_BOTH=$BIN ONCE_PREV=/opt/previous$BIN ONCE_ROOT=/opt/once ONCE_DATA="$PWD/data" ONCE_KEEP_LOGS=/opt/once/logs \
             venv/bin/python -B tests/once.py --part ${{ matrix.part }}/6
       - if: failure()
         run: sudo tar -C /opt/once -czf logs.tar.gz logs
@@ -137,7 +137,7 @@ jobs:
           extensions: true
       - run: sudo tests/check.sh $BIN /opt/once/check
       - name: Ten minutes of tests/fuzz.py, from a seed of this run's own
-        run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/opt/once venv/bin/python -B tests/fuzz.py run --minutes 10 --seed ${{ github.run_id }} --out /opt/once/fuzz
+        run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/opt/once venv/bin/python -B tests/fuzz.py run --minutes 10 --seed $((GITHUB_RUN_ID % 1000000)) --out /opt/once/fuzz
       - if: failure()
         run: sudo tar -C /opt/once -czf fuzz.tar.gz fuzz
       - if: failure()

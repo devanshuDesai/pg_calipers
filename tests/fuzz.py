@@ -1814,6 +1814,11 @@ def main():
                 run.save()
                 (Path(a.out) / f"server-{seed}.log").write_text(node.log())
             print(json.dumps({k: v for k, v in run.summary().items() if k in ("stats", "failures")}, indent=1, default=str))
+            broken = [c for c in run.cases if "error" in c]
+            compared = sum(st.get("comparisons", 0) for st in run.stats.values())
+            print(f"{len(run.cases)} cases, {compared} comparisons, {len(run.failures)} failures, {len(broken)} cases the fuzzer itself broke off: {[c['error'][:200] for c in broken]}")
+            if run.failures or broken or not compared:
+                sys.exit(1)
         elif a.cmd == "minimize":
             minimize(a.file, a.minutes)
         elif a.cmd == "psql":

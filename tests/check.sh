@@ -18,6 +18,7 @@ shared_preload_libraries = 'pg_calipers'
 shared_buffers = 1GB
 wal_level = minimal
 max_wal_senders = 0
+max_prepared_transactions = 4
 fsync = off
 synchronous_commit = off
 full_page_writes = off
@@ -32,12 +33,14 @@ export PG_CALIPERS_FAULTS=1
 psql=("$bin/psql" -X -h localhost -p "$port" -U bench -v ON_ERROR_STOP=1 -q)
 "${psql[@]}" -d postgres -c "CREATE DATABASE chk"
 "${psql[@]}" -d chk -c "CREATE EXTENSION vector"
-# (each check prints t or f; the script stops at an error it does not expect)
+# (As CSV, so that a check's false is a field "f" in any column, and a NULL is told from an empty text.)
 code=0
-"${psql[@]}" -d chk -f sql/check.sql > "$dir/check.out" 2>&1 || code=$?
-false_=$(grep -c '^ f$' "$dir/check.out" || true)
-echo "check.sql: exit $code, $false_ false, $(grep -c '^ t$' "$dir/check.out" || true) true"
-if [ "$code" != 0 ] || [ "$false_" != 0 ] || grep -q 'PANIC\|terminated by signal' "$dir/server.log"; then
+"${psql[@]}" -d chk -P format=csv -P null=NULL -P footer=off -f sql/check.sql > "$dir/check.out" 2>&1 || code=$?
+count() { grep -cE "(^|,)$1(,|\$)" "$dir/check.out" || true; }
+false_=$(count f) null=$(count NULL) true_=$(count t) skipped=$(grep -c '^skipped' "$dir/check.out" || true)
+echo "check.sql: exit $code; lines with true $true_, false $false_, NULL $null; $skipped skipped"
+[ -z "${CHECK_KEEP:-}" ] || cp "$dir/check.out" "$CHECK_KEEP"
+if [ "$code" != 0 ] || [ "$false_" != 0 ] || [ "$skipped" != 0 ] || [ "$true_" -lt 70 ] || grep -q 'PANIC\|terminated by signal' "$dir/server.log"; then
   tail -40 "$dir/check.out"; tail -20 "$dir/server.log"
   exit 1
 fi
