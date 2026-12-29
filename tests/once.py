@@ -15135,6 +15135,81 @@ def t_x93_vectors_read_from_toast():
     n.destroy()
 
 
+def t_x94_ordered_path_as_bitmap():
+    """X94: Postgres takes an ordered index path whose quals keep some of the rows for a bitmap scan's path too, at the ordered path's
+    price. The bitmap of a calipers scan with no ==> query is every page of the table, so a filter thought to keep no more rows than the
+    LIMIT read the whole table (0.6.0: a tenant of 10 of 100,000 rows in 13 ms, against 0.35 ms). 30,000 rows, and one with a NULL vector
+    in each tenant: (a) such filters (a tenant of 10 rows, three ids, ids from a subquery, two columns, a generic plan, a join's inner
+    side, partitions) are ordered index scans and give a scan's rows; (b) a ==> query still has its bitmap: alone, under OR, with a
+    filter, and beside an ORDER BY of the same column; (c) a count by a filter column with enable_seqscan off keeps its plan and its
+    answer (X42)."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        p.sql("CREATE TABLE docs (id int, tenant int, album int, note text, embedding vector(32))")
+        p.sql("INSERT INTO docs SELECT i, i % 3000, i % 50, 'n' || i % 7, CASE WHEN i <= 3000 THEN NULL ELSE "
+              "(SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) END FROM generate_series(1, 33000) i")
+        p.sql("CREATE INDEX docs_ix ON docs USING calipers (embedding vector_cosine_ops, tenant, album, id)")
+        p.sql("CREATE TABLE parts (LIKE docs) PARTITION BY HASH (tenant)")
+        for i in range(3):
+            p.sql(f"CREATE TABLE parts{i} PARTITION OF parts FOR VALUES WITH (MODULUS 3, REMAINDER {i})")
+        p.sql("INSERT INTO parts SELECT * FROM docs")
+        p.sql("CREATE INDEX parts_ix ON parts USING calipers (embedding vector_cosine_ops, tenant, album, id)")
+        p.sql("CREATE TABLE asked (t int)")
+        p.sql("INSERT INTO asked VALUES (5), (6), (7)")
+        for t in ("docs", "parts", "asked"):
+            p.sql(f"VACUUM ANALYZE {t}")
+        v = "'[" + ",".join(f"{np.sin(7 * j):.5f}" for j in range(32)) + "]'"
+        near = f"ORDER BY embedding <=> {v} LIMIT 10"
+        have = "embedding IS NOT NULL AND"  # (the index holds no row with a NULL vector; a scan puts those last)
+        cases = {
+            "a tenant of 10 rows": "SELECT id FROM docs WHERE {h} tenant = 7 " + near,
+            "three ids": "SELECT id FROM docs WHERE {h} id IN (4005, 4006, 4007) " + near,
+            "ids from a subquery": "SELECT id FROM docs WHERE {h} id = ANY (ARRAY(SELECT id FROM docs WHERE note = 'n3')) " + near,
+            "two columns": "SELECT id FROM docs WHERE {h} album = 7 AND tenant = 57 " + near,
+            "a join's inner side": "SELECT x.id FROM asked, LATERAL (SELECT id FROM docs WHERE {h} tenant = asked.t " + near + ") x",
+            "partitions": "SELECT id FROM parts WHERE {h} tenant = 7 " + near,
+        }
+        bad = []
+        with p.connect() as c:
+            def plan(sql):
+                return "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+
+            def truth(sql):
+                with c.transaction():
+                    c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                    return sorted(r[0] for r in c.execute(sql).fetchall())
+            for name, sql in cases.items():
+                got, how = sorted(r[0] for r in c.execute(sql.format(h="")).fetchall()), plan(sql.format(h=""))
+                if got != truth(sql.format(h=have)) or not got or "Bitmap" in how or "Index Scan using" not in how:
+                    bad.append((name, len(got), how))
+            c.execute(f"PREPARE g(int) AS SELECT id FROM docs WHERE tenant = $1 {near}")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            got, how = sorted(r[0] for r in c.execute("EXECUTE g(7)").fetchall()), plan("EXECUTE g(7)")
+            if got != truth(f"SELECT id FROM docs WHERE {have} tenant = 7 {near}") or "Bitmap" in how or "Index Scan using" not in how:
+                bad.append(("a generic plan", len(got), how))
+            c.execute("RESET plan_cache_mode")
+            check("X94 (a): a filter that keeps about LIMIT rows is an ordered index scan, never a bitmap of the whole table, with a scan's rows", not bad, f"{bad}")
+            ask = f"embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}::vector], 0.5)"
+            bad = []
+            for name, sql, bitmap in (("alone", f"SELECT id FROM docs WHERE {ask}", True), ("under OR", f"SELECT id FROM docs WHERE {ask} OR embedding ==> vquery('a', ARRAY['a'], ARRAY[(SELECT embedding FROM docs WHERE id = 9000)], 0.1)", True),
+                                      ("with a filter", f"SELECT id FROM docs WHERE {ask} AND album = 7", True), ("with an order", f"SELECT id FROM docs WHERE {ask} ORDER BY embedding <=> {v}", False)):
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off")
+                    if bitmap:
+                        c.execute("SET LOCAL enable_indexscan = off")
+                    got, how = sorted(r[0] for r in c.execute(sql).fetchall()), plan(sql)
+                if got != truth(sql) or not got or (bitmap and "Bitmap Index Scan on docs_ix" not in how):
+                    bad.append((name, len(got), how))
+            check("X94 (b): a ==> query keeps its bitmap scans, with a scan's rows", not bad, f"{bad}")
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off")
+                got = c.execute("SELECT count(*) FROM docs WHERE tenant = 7").fetchone()[0]
+            check("X94 (c): a count by a filter column with enable_seqscan off counts the rows with a NULL vector", got == 11, f"{got}")
+    finally:
+        p.destroy()
+
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":

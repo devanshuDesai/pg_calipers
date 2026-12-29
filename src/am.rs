@@ -3411,6 +3411,18 @@ unsafe extern "C-unwind" fn amcostestimate(
             price_out(startup, total);
             return;
         }
+        // Postgres takes an ordered path whose quals keep some of the rows for a bitmap scan's index path too
+        // (`get_index_paths`), at this path's price, without its order. With no ==> query that bitmap is every
+        // page of the table (`amgetbitmap`), and the executor then checks each row against the quals: priced as
+        // the few pages the kept rows are on, it won wherever a filter was thought to keep no more rows than
+        // the LIMIT. On 100,000 rows a tenant of 10 rows took 13 ms, against 0.35 ms for the ordered scan, and
+        // `id = ANY (ARRAY(SELECT ...))`, which the planner takes for 10 rows, 4 s with 10,000 ids, against 6 ms
+        // (once.py X94). So such an index has no bitmap in this query. (`info` is this planning's own copy, and
+        // `get_index_paths` reads the flag after this call. Where another qual of the query holds a ==> on
+        // the first column, a bitmap is of use, and the flag stays.)
+        if !asks_vquery((*info).rel, *(*info).opfamily) {
+            (*info).amhasgetbitmap = false;
+        }
         // The share of rows the filter columns' quals keep, as the planner estimates it.
         let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
         let kept = pg_sys::clauselist_selectivity(root, quals, (*(*info).rel).relid as i32, pg_sys::JoinType::JOIN_INNER, std::ptr::null_mut());
@@ -3567,6 +3579,34 @@ unsafe extern "C-unwind" fn amcostestimate(
         }
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
+    }
+}
+
+/// Whether a qual of a relation, a join's too, holds a ==> of the operator family of an index's first column:
+/// only such a qual gives that index a bitmap of some of the table's rows.
+unsafe fn asks_vquery(rel: *mut pg_sys::RelOptInfo, family: pg_sys::Oid) -> bool {
+    #[pg_guard]
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, family: *mut std::ffi::c_void) -> bool {
+        // SAFETY: a node of an expression of the query being planned, or null; the caller's Oid.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            // (a search strategy: the distance operators of the family are its ordering ones)
+            let searches = |op| pg_sys::get_op_opfamily_strategy(op, *family.cast::<pg_sys::Oid>()) != 0;
+            match (*node).type_ {
+                pg_sys::NodeTag::T_OpExpr if searches((*node.cast::<pg_sys::OpExpr>()).opno) => true,
+                pg_sys::NodeTag::T_ScalarArrayOpExpr if searches((*node.cast::<pg_sys::ScalarArrayOpExpr>()).opno) => true,
+                _ => pg_sys::expression_tree_walker_impl(node, Some(find), family),
+            }
+        }
+    }
+    // SAFETY: the planner's lists of the relation being planned.
+    unsafe {
+        let mut family = family;
+        [(*rel).baserestrictinfo, (*rel).joininfo]
+            .into_iter()
+            .any(|list| pgrx::PgList::<pg_sys::RestrictInfo>::from_pg(list).iter_ptr().any(|r| find((*r).clause.cast(), (&raw mut family).cast())))
     }
 }
 
