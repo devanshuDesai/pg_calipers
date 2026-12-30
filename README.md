@@ -17,7 +17,7 @@ ADD https://github.com/devanshuDesai/pg_calipers/releases/download/vVERSION/post
 RUN dpkg -i /tmp/pg_calipers.deb && rm /tmp/pg_calipers.deb
 ```
 
-Then, as a superuser, in each database:
+You also need pgvector 0.8 or 1.0. The image above has it; for the Postgres of apt.postgresql.org, install `postgresql-18-pgvector`. Then, as a superuser, in each database:
 
 ```sql
 CREATE EXTENSION pg_calipers CASCADE;  -- CASCADE also creates pgvector's extension, vector
@@ -76,14 +76,18 @@ On 1 million vectors of 768 dimensions, in memory, for one client:
 
 The setting is a target, measured on the index's own rows when it is built. It is not a promise for each query. [Check it on your own queries](docs/operations.md#check-the-recall).
 
-To set it for an application, use its role: `ALTER ROLE app SET calipers.recall = 0.98`. **If the column already has an HNSW index, set it before you build this one.** Postgres usually takes the calipers index as soon as it
-is built, and an exact search can be slower than what you have now. [The guide](docs/switch.md#from-pgvector-in-place) shows how to change over with no such moment.
+To set it for an application, a superuser runs `ALTER ROLE app SET calipers.recall = 0.98`. It holds for new connections only, so reconnect your connection pool.
+
+**If the column already has an HNSW index, do both before you build this one.** Postgres usually takes the calipers index as soon as it is built, and an exact search can be slower than what you have now.
+[The guide](docs/switch.md#from-pgvector-in-place) builds the new index hidden, so that nothing changes until you say so.
 
 The other settings have defaults that fit most users. If you run standbys, read [Before you go live](docs/operations.md#before-you-go-live) too: there one more setting matters.
 
 ## What to know before you use it
 
 - **What an index does not hold.** Rows with a NULL vector, and under cosine rows with a zero vector, are not in the index, so a search does not return them.
+- **Inner product can refuse a row.** An index with an `_ip_ops` class admits rows up to 1.1 times as long as the longest row at its build. A longer one makes the `INSERT` or `UPDATE` fail. If the lengths of your vectors
+  vary, give more room: `WITH (norm_headroom = 2)`. More room makes searches slower. Cosine and Euclidean indexes have no such limit.
 - **Disk.** The index is a small part in Postgres's own files, and a cache file under `$PGDATA/pg_calipers`: about 800 bytes a row at 768 dimensions. `pg_total_relation_size` does not count the cache file.
 - **Memory.** Searches are fast when the cache file is in memory. From disk they are slower, and at 10 million vectors the slowest 5% can take longer than with some other indexes.
 - **After a standby gets a new build** (`CREATE INDEX` or `REINDEX` on the primary), it makes its own cache file from the table. Until then its searches read the table or wait. The rows are right.
@@ -123,7 +127,8 @@ SELECT id FROM photos WHERE faces ==> vquery('"Person A" AND "Person B"', 'peopl
 
 ## Upgrading
 
-Install the new package, restart the server if `shared_preload_libraries` has `pg_calipers`, then run `ALTER EXTENSION pg_calipers UPDATE` in each database. From 0.5.0 or
+Install the new package on every server, standbys too. Restart those that have `pg_calipers` in `shared_preload_libraries`, the standbys first. Reconnect your connection pools. Only then run
+`ALTER EXTENSION pg_calipers UPDATE` in each database of the primary. From 0.5.0 or
 earlier, you build the indexes again. (Up to 0.4.0 the extension was named pg_proven.) [The steps for each version](docs/operations.md#upgrading).
 
 ## From source

@@ -16,6 +16,12 @@ SET calipers.recall = 0.98;                 -- for this session
 BEGIN; SET LOCAL calipers.recall = 1; COMMIT;  -- for one transaction, when it must be exact
 ```
 
+Run `ALTER ROLE` as a superuser. A role can do it for itself after a superuser allows it:
+
+```sql
+GRANT SET ON PARAMETER calipers.recall TO app;
+```
+
 Start with 0.98, then [measure the recall on your own queries](operations.md#check-the-recall). Set a higher target if your queries are not like your rows (short questions against long texts, for example).
 An index of [sets of vectors](internals.md#sets-and-) does not use this setting. Its searches are exact unless you set `calipers.probes` or `calipers.maxsim_depth`.
 
@@ -46,20 +52,21 @@ SET calipers.hide_indexes = 'items_hnsw';  -- in this session, search as if item
 | `max_parallel_maintenance_workers` | An index build uses this many threads and one more (3 by default). More threads build faster. `max_parallel_workers` and `calipers.max_build_threads` limit them. |
 | `max_worker_processes` | Folds, rebuilds and checks run in background workers. If none is free, an insert can have to do the work itself, or a search can have to read the table. |
 | `shared_buffers` | The cache files are not in it: the operating system keeps them in its page cache. Do not give all memory to `shared_buffers`. |
+| `max_pred_locks_per_transaction` | Only if you use `SERIALIZABLE` transactions: set it to `1024` and restart. With the default of 64, most transactions that search and write can fail and must be tried again (62% in one test, 5% with 1024). [Details](internals.md#serializable). |
 | `work_mem`, `hash_mem_multiplier` | Their product limits the memory of `==>` and MaxSim searches (there is a floor of 256 MB for both). |
 
 ## How to read the tables
 
 | Takes effect | How you set it | When it holds |
 |---|---|---|
-| session | `SET`, `SET LOCAL`, `ALTER ROLE`, `ALTER DATABASE`, or `postgresql.conf` | At once with `SET`. `ALTER ROLE` and `ALTER DATABASE` count from the next connection. |
+| session | `SET`, `SET LOCAL`, `ALTER ROLE`, `ALTER DATABASE`, or `postgresql.conf` | At once with `SET`. `ALTER ROLE` and `ALTER DATABASE` count from the next connection, and need a superuser (or `GRANT SET ON PARAMETER`). |
 | superuser | the same, but only a superuser can | the same |
 | reload | `postgresql.conf` or `ALTER SYSTEM` | after `SELECT pg_reload_conf()` |
 | restart | `postgresql.conf` or `ALTER SYSTEM` | after a restart of the server |
 
 A standby does not get settings from its primary. Set them on each server.
 
-`SHOW calipers.recall` can say `unrecognized configuration parameter` in a new session. The settings exist once the session has loaded the extension: after its first query on a table with a calipers index, after `LOAD 'pg_calipers'`,
+`SHOW calipers.recall` can say `unrecognized configuration parameter` in a new session. The settings exist once the session has loaded the extension: after its first query on a table with a calipers index, after `LOAD 'pg_calipers'` (for a superuser),
 or from the start if `shared_preload_libraries` has it. `SET` works before that too.
 
 ## Searches
@@ -91,7 +98,7 @@ or from the start if `shared_preload_libraries` has it. `SET` works before that 
 |---|---|---|---|---|
 | `calipers.background_fold` | `on` | session | Leave it on. A *fold* moves new rows into the cache file. | With `off`, the insert that starts a fold waits for all of it. |
 | `calipers.max_fold_workers` | `2` | reload | Raise it if many tables take writes at once. | Each one uses a slot of `max_worker_processes`, CPU and disk. |
-| `calipers.reindex_growth` | `4` | reload | The extension runs `REINDEX CONCURRENTLY` by itself when an index has this many times the rows of its last build, or when its rows have changed much. `0` turns that off: then run it yourself, in a quiet hour. Other values must be at least 2. | With `0`, searches become slower as the table grows. With the default, a rebuild can start at any hour. |
+| `calipers.reindex_growth` | `4` | reload | The extension runs `REINDEX CONCURRENTLY` by itself when an index has this many times the rows of its last build, or when its rows have changed much. `0` turns that off: then run it yourself, in a quiet hour. Other values must be at least 2. | With `0`, searches become slower as the table grows. And after a large load in the transaction that created or truncated the table, **each search reads the whole table until you run `REINDEX`**. With the default, a rebuild can start at any hour. |
 | `calipers.max_build_threads` | `0` | reload | Limits the threads of one build, so that it leaves CPU for your queries. `0` is the number of cores. | A lower limit makes builds slower. |
 | `calipers.delta_memory` | `64MB` | session | Lower it if many connections search many small partitions. | Too low: a session reads new rows again from the index's pages. |
 | `calipers.filter_order_memory` | `64MB` | session | Raise it if searches name a different tenant each time and the table has more than about 12 million rows. `0` turns it off. | Memory in each connection, kept until it ends. |
@@ -101,7 +108,7 @@ or from the start if `shared_preload_libraries` has it. `SET` works before that 
 | Setting | Default | Takes effect | When to change it | What it costs |
 |---|---|---|---|---|
 | `calipers.cache_dir` | `''` | restart | Puts the cache files in another directory: a faster disk, or an encrypted one. By default they are in `$PGDATA/pg_calipers`. [The directory must be safe](internals.md#checksums): owned by the server's user, and not writable by others. | A base backup does not copy the files there. In a memory file system they take memory that cannot be freed. Old files stay where they were. |
-| `calipers.cache_in_backups` | `on` | reload | `off` makes base backups smaller by the size of the cache files. | With `off`, a restored server first makes each cache again, about 3 minutes for 10 million rows. |
+| `calipers.cache_in_backups` | `on` | reload | `off` makes base backups smaller by the size of the cache files. It counts for new files: those already written stay in backups until a fold or a rebuild replaces them. | With `off`, a restored server first makes each cache again, about 3 minutes for 10 million rows. |
 | `calipers.replaced_cache_keep` | `1h` | reload | After a fold the old file stays this long, for a backup that is copying it. Raise it if your backups take longer. Lower it if the disk is small. | The disk holds each cache twice in this time. With `0`, a restored server may have to make a cache again. |
 | `calipers.erase_removed` | `off` | reload | `on` if deleted rows must leave the index's files at the next `VACUUM`. Set it on each server. [What it does not remove](internals.md#data-at-rest-and-what-a-delete-leaves). | Each such `VACUUM` writes the whole cache file again. |
 
@@ -118,7 +125,7 @@ or from the start if `shared_preload_libraries` has it. `SET` works before that 
 | `calipers.max_rebuild_workers` | `2` | reload | Raise it if a restored server has many indexes to make again. | Each uses a slot of `max_worker_processes`, CPU and disk. |
 | `calipers.rebuild_threads` | `0` | reload | Threads for one rebuild of a cache. `0` takes `max_parallel_maintenance_workers` and one more. | More threads take CPU from queries. |
 | `calipers.view_rows_max` | `2000000` | reload | Leave it. On a standby that follows many folds, it is the largest index for which a search itself works out which rows were removed. | Above it, searches can wait for a worker. |
-| `calipers.recalibrate_timeout` | `30min` | superuser | The longest time to measure recall again after an automatic rebuild (see `calibrate_with`). `0` is no limit. | The measurement keeps a transaction open. |
+| `calipers.recalibrate_timeout` | `30min` | superuser | The longest time to measure recall again after an automatic rebuild (see `calibrate_with`). `0` is no limit. Set it in `postgresql.conf`: only a background worker uses it, so `SET` in your session does nothing. | The measurement keeps a transaction open. |
 
 Two more are not for you to set: `calipers.version` shows the version of the library that this session runs, and `calipers.inject_fault` makes tests fail on purpose (it does nothing on an ordinary server).
 
@@ -131,6 +138,8 @@ ALTER INDEX items_embedding SET (sketch_dims = 256);
 REINDEX INDEX CONCURRENTLY items_embedding;  -- most options count only from the next build
 ```
 
+On a partitioned table, `ALTER INDEX` works on the index of each partition, not on the table's.
+
 Two of them count without a build: `calibrate_with` and `calibrate_k`, from the next measurement. The defaults fit most indexes.
 
 | Option | Default | When to change it | What it costs |
@@ -138,13 +147,13 @@ Two of them count without a build: `calibrate_with` and `calibrate_k`, from the 
 | `lists` | `0` | `0` makes one list for every 64 rows. Fewer lists build faster on very large tables. | The extension then does not rebuild the index because it grew. |
 | `sketch_dims` | `0` | `256` for tables of many millions of rows. `384` if the cache does not stay in memory, or if the slowest searches matter most. `0` lets the build choose (192 for a 768-dimension set that we measured). | More work for each search in memory: 10% to 25% on 1 million rows with `256`. |
 | `build_threads` | `0` | A number of threads for this index's build. `0` takes `max_parallel_maintenance_workers` and one more. | CPU during the build. |
-| `norm_headroom` | `1.1` | Inner product only. A new row can be this many times as long as the longest row at the build. A longer row is refused with an error. Set `2` if lengths vary, and on a logical replication subscriber. | More room makes searches slower. |
+| `norm_headroom` | `1.1` | Inner product only. A new row can be this many times as long as the longest row at the build. A longer row is refused: the `INSERT` or `UPDATE` fails. Set `2` if lengths vary, and on a logical replication subscriber. | More room makes searches slower. |
 | `calibrate_with` | not set | A query that returns a sample of your real searches. After each automatic rebuild, the extension measures recall on them. [Details](operations.md#check-the-recall). | One exact search and some approximate ones for each sample. |
 | `calibrate_k` | `10` | The `LIMIT` that `calibrate_with` measures for. | Nothing. |
 | `read_checks` | `true` | Leave it on. A search checks each part of the cache file that it reads, so a damaged disk cannot give wrong rows. | 1% to 8% of the time of a search without a filter. |
 | `int16_basis` | `true` | Leave it on. It keeps a 16-bit copy of a matrix in the cache file, which saves CPU. Only an index built on x86 has it. | 0.8 MB of disk at 768 dimensions. |
 | `codes_in_pages` | `false` | `true` if a standby must search at full speed at once after a `REINDEX`. | Twice the disk, twice the backup, and WAL as large as the cache. |
 | `four_bit_levels` | `false` | `true` if the cache is a little too large for the memory or the disk: it becomes 12% smaller. | Searches in memory take 4% to 12% longer. |
-| `coded_dims` | `0` | For a smaller cache: `384` made it 21% smaller for a 768-dimension set. `0` lets the build choose. | Postgres reads more rows of the table for each search. |
+| `coded_dims` | `0` | For a smaller cache: `384` made it 17% smaller for a 768-dimension set. `0` lets the build choose. | Postgres reads more rows of the table for each search. |
 
 The measurements behind these numbers are in [How pg_calipers works](internals.md). The figures come from our test data and machines. Yours will differ.

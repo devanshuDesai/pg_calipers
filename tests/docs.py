@@ -99,8 +99,10 @@ def same(what, page, real):
 def settings(c, text):
     effect = {"user": "session", "superuser": "superuser", "sighup": "reload", "postmaster": "restart"}
     real = {}
-    for name, context, source in c.execute("SELECT name, context, source FROM pg_settings WHERE name LIKE 'calipers.%' AND context <> 'internal'").fetchall():
+    for name, context, source, now, boot in c.execute("SELECT name, context, source, setting, coalesce(boot_val, '') FROM pg_settings WHERE name LIKE 'calipers.%' AND context <> 'internal'").fetchall():
         shown = c.execute("SELECT current_setting(%s)", (name,)).fetchone()[0]
+        # (the server's configuration may give a value, but it must be the built-in one: calipers.preload is told by itself)
+        assert now == boot, (name, now, boot)
         real[name] = (shown or "''", effect[context], source)
     # A server's own file gives this one's value to the first process that needs it, and the server keeps it until it stops: X67.
     assert real["calipers.cache_dir"][1] == "reload"
@@ -232,6 +234,27 @@ def run(n, text_of):
             ok("README.md: its searches", searches == 4, str(searches))
 
 
+def a_role(n):
+    """What docs/settings.md says of a role that is not a superuser, on a server that does not preload the library."""
+    n.conf("shared_preload_libraries = ''")
+    n.stop()
+    n.start()
+    n.sql("REVOKE SET ON PARAMETER calipers.recall FROM app")
+
+    def may(q):
+        try:
+            n.sql(q, user="app")
+            return True
+        except once.psycopg.errors.InsufficientPrivilege:
+            return False
+
+    own = "ALTER ROLE app SET calipers.recall = 0.97"
+    before, load = may(own), may("LOAD 'pg_calipers'")
+    n.sql("GRANT SET ON PARAMETER calipers.recall TO app")
+    ok("a role sets calipers.recall for itself only once it is allowed to", (before, load, may(own)) == (False, False, True))
+    ok("its next connection has the value", n.one("SHOW calipers.recall", user="app") == "0.97")
+
+
 def main():
     text_of = pages()
     links(text_of)
@@ -255,6 +278,7 @@ def main():
             got = {r[0]: r[1] for r in n.sql("SELECT name, setting FROM pg_settings WHERE name = ANY (ARRAY['shared_preload_libraries', 'calipers.preload', 'max_worker_processes'])")}
             ok(f"{name}: a server starts with its configuration", got == {"shared_preload_libraries": "pg_calipers", "calipers.preload": "on", "max_worker_processes": "18"}, str(got))
     run(n, text_of)
+    a_role(n)
     n.destroy()
     print(f"\n{len(bad)} wrong" if bad else "\nthe pages agree with the extension")
     sys.exit(1 if bad else 0)

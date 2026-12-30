@@ -77,7 +77,7 @@ takes to make the codes again, written through Postgres's bulk writer so they ar
 replicated and backed up like any index: the segment's model (mean, basis, steps, the lists'
 centres and sizes: some 2 MB at 768 dimensions, more with more lists), each built row's ctid and
 a keyed 64-bit hash of its vector, the filter columns, the dead-row bits, and the rows inserted
-since the build. That is 16 bytes a built row against some 600 in the cache: on 300,000 Cohere
+since the build. That is 16 bytes a built row against some 800 in the cache (some 600 in earlier builds, as in the next measurement): on 300,000 Cohere
 rows (halfvec), 7 MB of pages and of build WAL for a 175 MB cache. The codes are stored once, in
 the cache file, except after a fold: the disk then holds the cache twice for
 `calipers.replaced_cache_keep` (an hour by default; see Backups). Inserts encode with the model
@@ -514,7 +514,7 @@ same exact answers as a sequential scan, and `calipers_verify` sound. The layer 
 durable at once, so a disk that loses a flushed write is not modelled.
 The cache files do not follow the index's tablespace: they go to `$PGDATA/pg_calipers` or
 `calipers.cache_dir`, one place for the whole server, and the tablespace holds only the index's
-pages (about 16 bytes a built row, against some 600 in the cache at 768 dimensions). So
+pages (about 16 bytes a built row, against some 800 in the cache at 768 dimensions). So
 `pg_tablespace_size` counts about 3% of a calipers index, and `ALTER INDEX ... SET TABLESPACE`
 writes the new cache beside the old one in the same directory: a volume too full for a second
 cache leaves the index with none, and queries read the table, until there is room (red team
@@ -771,7 +771,7 @@ backend that still maps one lets go of it at the end of its next transaction).
 ### Seeing the files
 
 `pg_total_relation_size` counts an index's pages, about 16 bytes a built
-row, and not its cache, some 600 bytes a row at 768 dimensions. `SELECT * FROM calipers_files()`
+row, and not its cache, some 800 bytes a row at 768 dimensions. `SELECT * FROM calipers_files()`
 lists every file pg_calipers keeps for the current database's indexes, in each directory it may
 use: the index's oid, the kind (cache, mask, unfolded rows, temporary, lock, other), the bytes,
 whether the index still has that file (false for one the next sweep removes; for a temporary
@@ -965,7 +965,7 @@ rounding of the added coordinate. M is set when the index is given its segment: 
 or `REINDEX`, the longest row then in the table times `norm_headroom` (an index option, default
 1.1; `WITH (norm_headroom = 2)`); by the insert or vacuum that gives an index built empty its
 segment (see Inserts), the longest of its rows then times the larger of `norm_headroom` and 2,
-since its first rows say less about the rows to come. The rebuild worker's REINDEX (see Rebuilds)
+since its first rows say less about the rows to come. The rebuild worker's REINDEX (see [Rebuilds when an index outgrows its lists](#rebuilds-when-an-index-outgrows-its-lists))
 keeps at least the old index's M, so no row the old index admitted is refused after it; after a
 load in one transaction (an index with no segment, which admitted rows of any length) it sets M
 as an insert that gives the index its segment does, the longest row times the larger of
@@ -1026,7 +1026,7 @@ UNION
 ORDER BY distance LIMIT 10;
 ```
 
-`UNION` takes a row that passes both branches once. `UNION ALL`, which this file gave until
+`UNION` takes a row that passes both branches once. `UNION ALL`, which the README gave until
 0.3.2, keeps it twice, and it then takes the place of a row that belongs in the answer. Where
 the select list has no key, make the branches share no row instead: `AND (tenant = 1500) IS NOT
 TRUE` in the second one, which also keeps the rows whose tenant is NULL, as `AND tenant <> 1500`
@@ -2149,7 +2149,7 @@ from the table's row. Postgres keeps a `vector` of more than about 500 floats ou
 TOAST, by default, so each of those rows costs a TOAST index lookup and chunk reads (about 5
 buffers). `ALTER TABLE t ALTER COLUMN embedding SET STORAGE PLAIN` before loading keeps a
 `vector` of up to about 2,000 floats (a `halfvec` of up to about 4,000) in its row. On Cohere 1M
-(768 d, 4 cores, 8 clients), before the change above, when each returned row's vector was read
+(768 d, 4 cores, 8 clients), before the change in [One read of each returned row's vector](#one-read-of-each-returned-rows-vector), when each returned row's vector was read
 twice, server CPU a query fell 26% to 29% under a filter that keeps 1 row in 10,000, 18% to 23%
 under 1 in 1,000, 13% to 17% under 1 in 100 at settings that read lists (10% for exact search),
 and 5% to 18% with no filter (open-search-bench
