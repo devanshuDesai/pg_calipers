@@ -14307,8 +14307,8 @@ def t_x91_shards():
     """X91: docs/shards.md, run as written (only hosts, ports and names changed): two shards and a coordinator that holds no rows. 40,000
     rows, split by id. (a) `nearest` gives the 10 nearest of all the rows, as one table with all of them does; (b) with a shard stopped
     it gives an error, not a short answer, and answers again once the shard is back; (c) a search canceled while the shards work
-    leaves nothing behind: the next search in the session is right."""
-    text = (Path(__file__).resolve().parent.parent / "docs/shards.md").read_text()
+    leaves nothing behind: the next search in the session is right; (d) a shard taken off the list during a search still counts in its answer."""
+    text = Path(os.environ.get("ONCE_SHARDS_PAGE", Path(__file__).resolve().parent.parent / "docs/shards.md")).read_text()
     blocks = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
     n_rows, nq = 40_000, 30
     base, qs = cohere(n_rows + nq)[:n_rows], cohere(n_rows + nq)[n_rows:]
@@ -14364,6 +14364,24 @@ def t_x91_shards():
             again = sum([r[0] for r in k.execute(ask, (q,)).fetchall()] != want(k, q) for q in vs[:10])
             check("X91 (c): a canceled search leaves no connection with an answer on its way, and the next ones are right", bool(stopped) and left == 0 and again == 0,
                   f"{stopped or 'not canceled'}; {left} connections left; {again} of the next 10 searches differ")
+            # (a new session prepares its statement on the second shard, which waits for the lock; the first shard has its search by then)
+            answer = []
+            with c.connect() as z, shards[1].connect() as h:
+                register_vector(z)
+                h.autocommit = False
+                h.execute("LOCK TABLE items IN ACCESS EXCLUSIVE MODE")
+                t = threading.Thread(target=lambda: answer.extend(r[0] for r in z.execute(ask, (vs[2],)).fetchall()))
+                t.start()
+                asks = "SELECT 1 FROM pg_stat_activity WHERE query LIKE 'PREPARE nearest%%' AND wait_event_type = 'Lock'"
+                with shards[1].connect() as w:
+                    waits = any(w.execute(asks).fetchone() or time.sleep(0.1) for _ in range(100))
+                k.execute("DELETE FROM shards WHERE name = 'shard1'")
+                h.rollback()
+                t.join(30)
+            k.execute("INSERT INTO shards VALUES ('shard1')")
+            truth = want(k, vs[2])
+            check("X91 (d): a shard taken off the list while a search runs does not take its rows out of the answer", waits and answer == truth and any(i % 2 for i in truth),
+                  f"the search waited: {waits}; {len(set(truth) - set(answer))} of 10 rows missing; {sum(i % 2 for i in truth)} of them are of the shard taken off")
     finally:
         for s in [c, *shards]:
             s.destroy()
