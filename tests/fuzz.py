@@ -1273,10 +1273,17 @@ class Case:
                 # (a zero query under cosine: no row has a distance to it, and the scan gives the rows the index holds; WITH TIES all of
                 # them, as all tie. A search of some lists may give fewer: K4, counted as any short answer)
                 conds = list(sub["where"]) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
-                holds = self.q(self.A, f"SELECT count(*) FROM t{where_sql(conds)}")[0][0] - (sub.get("offset") or 0)
-                want = holds if every_list(self.P, mode) and sub.get("ties") else min(sub["n"], holds)
+                inside = {i for i, in self.q(self.A, f"SELECT id FROM t{where_sql(conds)}")}
+                holds = max(0, len(inside) - (sub.get("offset") or 0))
+                want = holds if sub.get("ties") else min(sub["n"], holds)
                 if len(idx) < want:
                     errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")
+                # (more, or others, only where the run may have had another plan than the EXPLAIN)
+                elif spec["form"] != "prep_auto" or j < 2:
+                    if len(idx) > want:
+                        errs.append(f"too many rows for a zero query: {len(idx)}, the index holds {want} of them")
+                    if ids and not set(ids) <= inside:
+                        errs.append(f"rows the index does not hold: {sorted(set(ids) - inside)[:10]}")
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
                 for jj, rows in out["absolute"].items():
