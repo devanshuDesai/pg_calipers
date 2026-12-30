@@ -580,3 +580,77 @@ fn vquery_terms(query: &str) -> Vec<String> {
     }
     names
 }
+
+/// What one call site of `vquery(query, dictionary, radius)` last returned, and for what: kept in the function
+/// manager's `fn_extra`, in its memory.
+struct Looked {
+    dictionary: pg_sys::Datum,
+    radius: pg_sys::Datum,
+    /// The query's text, detoasted.
+    text: *mut pg_sys::varlena,
+    /// The role that asked, and the snapshot that the dictionary was read under: its xmin, xmax, command and
+    /// count of transactions ended. Two of a backend's snapshots with the same four see the same rows.
+    role: pg_sys::Oid,
+    snapshot: (u32, u32, u32, u64),
+    value: pg_sys::Datum,
+}
+
+/// `vquery(query, dictionary, radius)`: what `lookup`, the function beside it that reads the names' vectors from
+/// the dictionary, returns, asked once for all rows of a statement. (Postgres calls a STABLE function in a
+/// filter for each row: some 60 us, where the check of the row itself takes 1 to 30.)
+unsafe fn looked_up(fcinfo: pg_sys::FunctionCallInfo, lookup: &std::ffi::CStr) -> pg_sys::Datum {
+    // SAFETY: the function manager's call of a function of three arguments (text, regclass, float8), whose
+    // `fn_extra` only this function sets; what it points to is in `fn_mcxt` and lives as long.
+    unsafe {
+        let flinfo = (*fcinfo).flinfo;
+        let args = (*fcinfo).args.as_slice(3); // (STRICT: none is NULL)
+        let text = pg_sys::pg_detoast_datum_packed(args[0].value.cast_mut_ptr());
+        let role = pg_sys::GetUserId();
+        let snapshot = pg_sys::ActiveSnapshotSet().then(|| {
+            let s = pg_sys::GetActiveSnapshot();
+            ((*s).xmin.into_inner(), (*s).xmax.into_inner(), (*s).curcid, (*s).snapXactCompletionCount)
+        });
+        let last = (*flinfo).fn_extra.cast::<Looked>();
+        if !last.is_null() {
+            let l = &*last;
+            if l.role == role && Some(l.snapshot) == snapshot && l.dictionary == args[1].value && l.radius == args[2].value && pgrx::varlena::varlena_to_byte_slice(l.text) == pgrx::varlena::varlena_to_byte_slice(text) {
+                // (a copy, in the caller's memory: this one goes when the site is next called for something else)
+                return pg_sys::datumCopy(l.value, false, -1);
+            }
+            let (text, value) = (l.text, l.value);
+            (*flinfo).fn_extra = std::ptr::null_mut();
+            pg_sys::pfree(text.cast());
+            pg_sys::pfree(value.cast_mut_ptr());
+            pg_sys::pfree(last.cast());
+        }
+        // (the function of that name and these arguments in this one's schema: the extension's own)
+        let types = [pg_sys::TEXTOID, pg_sys::REGCLASSOID, pg_sys::FLOAT8OID];
+        let types = pg_sys::buildoidvector(types.as_ptr(), 3);
+        let schema = pg_sys::get_func_namespace((*flinfo).fn_oid);
+        let f = pg_sys::GetSysCacheOid(pg_sys::SysCacheIdentifier::PROCNAMEARGSNSP as i32, pg_sys::Anum_pg_proc_oid as i16, pg_sys::Datum::from(lookup.as_ptr()), pg_sys::Datum::from(types), pg_sys::Datum::from(schema), pg_sys::Datum::from(0));
+        if f == pg_sys::InvalidOid {
+            error!("calipers: this database's pg_calipers is older than its library: run ALTER EXTENSION pg_calipers UPDATE");
+        }
+        let value = pg_sys::OidFunctionCall3Coll(f, pg_sys::InvalidOid, args[0].value, args[1].value, args[2].value);
+        let Some(snapshot) = snapshot else { return value };
+        let old = pg_sys::MemoryContextSwitchTo((*flinfo).fn_mcxt);
+        let copy = |d: pg_sys::Datum| pg_sys::datumCopy(d, false, -1);
+        let kept = pg_sys::palloc(std::mem::size_of::<Looked>()).cast::<Looked>();
+        kept.write(Looked { dictionary: args[1].value, radius: args[2].value, text: copy(pg_sys::Datum::from(text)).cast_mut_ptr(), role, snapshot, value: copy(value) });
+        pg_sys::MemoryContextSwitchTo(old);
+        (*flinfo).fn_extra = kept.cast();
+        value
+    }
+}
+
+#[pg_extern(sql = false)]
+fn calipers_vquery_of(fcinfo: pg_sys::FunctionCallInfo) -> pgrx::Internal {
+    // SAFETY: the function manager's call. (`Internal` stands for a plain Datum here: the SQL says vquery)
+    unsafe { pgrx::Internal::from(Some(looked_up(fcinfo, c"calipers_vquery_lookup"))) }
+}
+
+#[pg_extern(sql = false)]
+fn calipers_vquery_l2_of(fcinfo: pg_sys::FunctionCallInfo) -> pgrx::Internal {
+    // SAFETY: the function manager's call. (`Internal` stands for a plain Datum here: the SQL says vquery_l2)
+    unsafe { pgrx::Internal::from(Some(looked_up(fcinfo, c"calipers_vquery_l2_lookup"))) }
+}

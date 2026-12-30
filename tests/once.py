@@ -6,6 +6,8 @@ Clusters are throwaway, under /root/vecbench/once-*, on localhost ports 28971 to
 pg-F build, and are removed at the end. Data: Cohere 100k (768 d) and 1M (for the larger tests).
 
 Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
+       .venv/bin/python -I tests/once.py --part 2/6   the second of six parts of all of them, which do not depend on each other
+(.github/workflows/tests.yml shows what a machine needs for them: ONCE_BIN, ONCE_BOTH, ONCE_DATA and a user vecbench.)
 """
 import json, mmap, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
@@ -197,8 +199,18 @@ _cohere = {}
 
 
 def cohere(n):
-    """Cohere rows (768 d): the 100k set, or the 1M one for more."""
+    """Cohere rows (768 d): the 100k set, or the 1M one for more. Without the 1M set (tests/data.py makes only the other), the rows
+    past 100,000 are each the direction between two of the 100k, no pair twice."""
     name = "cohere-100k" if n <= 100_000 else "cohere-1m"
+    if n > 100_000 and not (DATA / name / "base.f32").exists():
+        if len(_cohere.get("mixed", ())) < n:
+            base = cohere(100_000)
+            out = np.empty((n, 768), dtype=np.float32)
+            for k in range(0, n, 100_000):  # (each block pairs row i with row i + 7,919 k)
+                part = base if k == 0 else base + np.roll(base, -7919 * (k // 100_000), axis=0)
+                out[k:k + 100_000] = (part / np.linalg.norm(part, axis=1, keepdims=True))[:n - k]
+            _cohere["mixed"] = out
+        return _cohere["mixed"][:n]
     if name not in _cohere:
         meta = {"cohere-100k": 100_000, "cohere-1m": 1_000_000}[name]
         _cohere[name] = np.memmap(DATA / name / "base.f32", dtype=np.float32, mode="r", shape=(meta, 768))
@@ -305,7 +317,7 @@ def big():
     design's 500,000 would take 2.2 GB of the 2.5 GB this work may use; at 300,000 the model is a larger share of
     the pages, so the bound is harder to meet, not easier.)"""
     if "node" not in _big:
-        n = Node("big", 28974).init().start()
+        n = Node("big", 28957).init().start()  # (a port of its own: this node runs on beside the later tests)
         extensions(n)
         load(n, n=int(os.environ.get("ONCE_BIG_ROWS", "300000")))
         n.sql("CREATE INDEX items_id ON items (id)")
@@ -3203,6 +3215,9 @@ def t_x7_every_row_disagrees():
         c.execute("SELECT calipers_rebuild('t_ix'::regclass)")
     took = time.time() - t0
     log = n.log()[log0:]
+    while "whose vector did not match" not in log and time.time() - t0 < took + 10:  # (the worker logs its counts after its cache is there to use)
+        time.sleep(0.1)
+        log = n.log()[log0:]
     warned = log.count("has not the vector its index entry was made from")
     counted = f"{rows} whose vector did not match" in log
     bad = 0
@@ -3543,8 +3558,8 @@ def t_w2_worker_faults():
           f"{len(kills)} terminated, {stopped} stopped in their folds, gone in {[round(g, 2) for g in gone_in]} s; crash lines {crashed(log)[:2]}; "
           f"folds {folds0} -> {folds}; insert errors {errors[:2]}; differ {bads}")
 
-    # (e) a fold made by hand, under statement_timeout at a quarter of the time an equal fold took (half
-    # was not enough: e1's fold once ended before it, faster than e0's first): it stops within 0.2 s of
+    # (e) a fold made by hand, under statement_timeout at a quarter of the time the fastest of four equal folds took
+    # (of the first alone, a slow write to disk made it 10 times a fold's usual time, and e1's fold ended before the timeout): it stops within 0.2 s of
     # the timeout (the next 8,192 rows, and the writeback thread's piece of 8 MB as the
     # error unwinds), moves nothing on, leaves no file, and the next fold works. The tables of (d) and
     # (a) are dropped first, and a checkpoint frees their WAL, so that the test fits in 4 GB of disk.
@@ -3552,11 +3567,13 @@ def t_w2_worker_faults():
         p.sql(f"DROP TABLE {n}")
     p.sql("CHECKPOINT")
     tables(["e0", "e1"], rows=200_000)
-    for t in ("e0", "e1"):
-        p.sql(f"INSERT INTO {t} SELECT id + 5000000, embedding, cat FROM {t} WHERE id < 9000")
-    t0 = time.time()
-    p.sql("SELECT calipers_fold('e0_ix'::regclass)")
-    took = time.time() - t0
+    p.sql("INSERT INTO e1 SELECT id + 5000000, embedding, cat FROM e1 WHERE id < 9000")
+    took = 1e9
+    for k in range(4):
+        p.sql(f"INSERT INTO e0 SELECT id + {5 + k}000000, embedding, cat FROM e0 WHERE id < 9000")
+        t0 = time.time()
+        p.sql("SELECT calipers_fold('e0_ix'::regclass)")
+        took = min(took, time.time() - t0)
     before, files0 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
     err, t0 = "", time.time()
     with p.connect() as c:
@@ -3567,14 +3584,24 @@ def t_w2_worker_faults():
             err = str(e).splitlines()[0][:120]
     stopped_in = time.time() - t0
     after, files1 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    # (and a timeout that comes while the last of the file goes to a slow disk: up to 0.6.0 the fold then went on to its end)
+    late = ""
+    with p.connect() as c:
+        c.execute("SET calipers.inject_fault = 'cache_flush_slow'")
+        c.execute(f"SET statement_timeout = {int(took * 1000) + 700}")
+        try:
+            c.execute("SELECT calipers_fold('e1_ix'::regclass)")
+        except psycopg.Error as e:
+            late = str(e).splitlines()[0][:120]
+    slow = (info(p, "e1_ix")["fold"], sorted(f.name for f in p.cache_dir().iterdir()) == files0)
     bad, plans = exact(p, table="e1", plan="index", nq=20)
     p.sql("SELECT calipers_fold('e1_ix'::regclass)")
     bad2, _ = exact(p, table="e1", plan="index", nq=20)
     check("W2: a fold by hand under statement_timeout stops soon after it, moves nothing on and leaves no file; the next fold works",
-          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0
+          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0 and "statement timeout" in late and slow == (before["fold"], True)
           and bad == 0 and plans == {"index"} and info(p, "e1_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
           f"an equal fold took {took:.2f} s; timeout at {took / 4:.2f} s, error {err!r} after {stopped_in:.2f} s; "
-          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 20 differ")
+          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; on a slow disk {late!r}, fold and files the same: {slow}; {bad} then {bad2} of 20 differ")
 
     # (b) autovacuum with writers crossing the line: none cancelled
     p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 8000, autovacuum_vacuum_insert_scale_factor = 0, "
@@ -6686,7 +6713,7 @@ def t_x12_distance_bound_ends_scan():
         near = [c.execute(seq, (q,)).fetchall() for q in qs]
         texts = [c.execute("SELECT %s::text", (q,)).fetchone()[0] for q in qs]
     lt = "SELECT id FROM items WHERE embedding <=> %s < %s ORDER BY embedding <=> %s LIMIT 10"
-    ends = {"custom": [], "generic": [], "dead": []}
+    ends = {"custom": [], "generic": [], "before": [], "dead": [], "exact": []}
     wrong, guessed, back, now = [], [], [], ["custom", ""]
     with p.connect() as c:
         c.prepare_threshold = None  # (psycopg prepares nothing: plan_cache_mode alone picks the plan)
@@ -6721,23 +6748,40 @@ def t_x12_distance_bound_ends_scan():
                         wrong.append((mode, name, got, want))
         # Rows dead past the bound, with 8 lists searched: of the first 5 queries' 300 nearest rows, delete all but
         # each query's 1st and 3rd, so that the rows past the bound are dead for a long way.
-        now[0] = "dead"
+        now[0] = "before"
         c.execute("SET plan_cache_mode = auto")
         c.execute("SET enable_indexscan = off")
         c.execute("SET enable_seqscan = on")
         far = [c.execute(seq.replace("LIMIT 101", "LIMIT 300"), (q,)).fetchall() for q in qs[:5]]
         keep = {rows[i][0] for rows in far for i in (0, 2)}
         gone = sorted({r[0] for rows in far for r in rows} - keep)
-        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
+        # (8 lists are an approximate search, and which rows they hold depends on the processor's arithmetic. So the measure is the
+        # same search before the deletion: a row it found and that is still there must be found after.)
         bounds = [(rows[2][1] + rows[3][1]) / 2 for rows in far]
+        c.execute("SET enable_indexscan = on")
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET calipers.probes = 8")
+        found = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
+        c.execute("RESET calipers.probes")
+        c.execute("SET enable_indexscan = off")
+        c.execute("SET enable_seqscan = on")
+        c.execute("DELETE FROM items WHERE id = ANY(%s)", (gone,))
         after = [[r[0] for r in c.execute(lt, (q, t, q)).fetchall()] for q, t in zip(qs[:5], bounds)]
         c.execute("SET enable_indexscan = on")
         c.execute("SET enable_seqscan = off")
         c.execute("SET calipers.probes = 8")
+        now[0] = "dead"
+        for q, t, want, had in zip(qs[:5], bounds, after, found):
+            got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
+            if got != [i for i in want if i in got] or not {i for i in had if i in want} <= set(got):
+                wrong.append(("dead", "d < t", got, want, had))
+        now[0] = "exact"
+        c.execute("SET calipers.recall = 1; SET calipers.probes = 0")
         for q, t, want in zip(qs[:5], bounds, after):
             got = [r[0] for r in c.execute(lt, (q, t, q)).fetchall()]
             if got != want:
-                wrong.append(("dead", "d < t", got, want))
+                wrong.append(("dead, exact", "d < t", got, want))
+        c.execute("RESET calipers.recall")
         c.execute("RESET calipers.probes")
     check("X12: under a distance bound, 165 searches in 8 forms (custom and generic plans, and with dead rows) give a sequential scan's rows",
           not wrong, f"{len(wrong)} wrong: {wrong[:2]}")
@@ -12022,8 +12066,7 @@ def t_x75_device_fails_writeback():
             made = bool(loop) and sh("mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E", "lazy_itable_init=1", loop).returncode == 0 \
                 and sh("mount", loop, str(mnt)).returncode == 0
         if not made:
-            record("X75: a device that fails its writes at writeback (skipped: no loop device or mount here)", True, f"skipped: {steps}")
-            return
+            return skip("X75", f"no loop device or mount here: {steps}")
         shutil.chown(mnt, "vecbench")
         os.chmod(mnt, 0o700)
         n = Node("lt75", 28955).init(conf=f"calipers.cache_dir = '{mnt}'").start()
@@ -13506,9 +13549,9 @@ def t_x84_threads_hold_signals():
     bads.append(exact(n, plan="index", nq=10)[0])
     stop.set()
     w.join()
-    kinds = {k: sum(k in what for what in seen.values()) for k in ("calipers fold", "calipers rebuild", "postgres 1")}
+    kinds = {k: sum(k in what for what in seen.values()) for k in ("calipers fold", "calipers rebuild", "postgres: bench ")}  # (the last: the sessions)
     check("X84: every thread beside a process's own, in builds, folds by hand, fold workers and a cache made again, holds the signals Postgres handles",
-          not takes and kinds["calipers fold"] >= 4 and kinds["postgres 1"] >= 12 and in_workers == 4 and sum(bads) == 0,
+          not takes and kinds["calipers fold"] >= 4 and kinds["postgres: bench "] >= 12 and in_workers == 4 and sum(bads) == 0,
           f"{len(seen)} threads seen {kinds}; {len(takes)} took signals {list(takes.values())[:2]}; {in_workers} folds in workers; {bads} of 10 differ")
     check("X84: a session has one thread again after its build and each of 12 folds", set(lefts) == {1}, f"threads left {lefts}")
 
@@ -14223,9 +14266,8 @@ def t_x90_recall_target_ip():
     n = Node("ip90", 28989).init().start()
     extensions(n)
     n_rows, nq = 100_000, 200
-    base = np.array(cohere(n_rows + nq), dtype=np.float32)
-    base /= np.linalg.norm(base, axis=1, keepdims=True)
-    rows, qs = base[:n_rows], base[n_rows:]
+    unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
+    rows, qs = unit(np.array(cohere(n_rows), dtype=np.float32)), unit(queries(nq))
     uneven = rows * np.random.default_rng(90).lognormal(0.0, 0.3, n_rows).astype(np.float32)[:, None]
     sql = "SELECT id FROM %s ORDER BY embedding <#> %%s LIMIT 10"
     for what, vectors, table in (("(a) lengths spread by 30%", uneven, "a90"), ("(b) one length", rows, "b90")):
@@ -14326,6 +14368,12 @@ def t_x91_shards():
             s.destroy()
 
 
+def has_both(b):
+    """Has the install whose programs are in b both pg_bitbm25 and pg_calipers?"""
+    share = Path(run([b / "pg_config", "--sharedir"]).stdout.strip()) if (b / "pg_config").exists() else b
+    return all((share / f"extension/{e}.control").exists() for e in ("pg_bitbm25", "pg_calipers"))
+
+
 def t_x92_hybrid():
     """X92: docs/hybrid.md, run as written, with pg_bitbm25 beside pg_calipers (ONCE_BOTH names the bin directory of a Postgres that has
     both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) The fused search gives what this test
@@ -14333,7 +14381,7 @@ def t_x92_hybrid():
     sessions insert, delete and change both columns, the server is killed; after its recovery no acknowledged row is lost, each index
     agrees with the table, and (c) so does a standby made after it, which then follows more writes and a REINDEX CONCURRENTLY of both."""
     both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
-    if not all((both.parent / f"share/postgresql/extension/{e}.control").exists() for e in ("pg_bitbm25", "pg_calipers")):
+    if not has_both(both):
         return skip("X92", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
     text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
     block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
@@ -15135,10 +15183,534 @@ def t_x93_vectors_read_from_toast():
     n.destroy()
 
 
+def t_x95_ordered_path_as_bitmap():
+    """X95: Postgres takes an ordered index path whose quals keep some of the rows for a bitmap scan's path too, at the ordered path's
+    price. The bitmap of a calipers scan with no ==> query is every page of the table, so a filter thought to keep no more rows than the
+    LIMIT read the whole table (0.6.0: a tenant of 10 of 100,000 rows in 13 ms, against 0.35 ms). 30,000 rows with a vector and 3,000
+    with none. (a) No plan of such a filter has a bitmap with no ==> among its index quals, and each gives a scan's distances in order,
+    over the rows with a vector (an index of an ordered scan holds no others: README): also with a ==> that this index cannot answer (on
+    another column, under NOT, ALL of an array), a partial index, partitions, a join, a generic plan. (b) A ==> query keeps its bitmap:
+    alone, under OR (beside an ORDER BY too), with a filter, with an order, with its operands the other way round. (c) An order by two
+    distances, which failed, sorts. (d) A count by a filter column with enable_seqscan off counts the rows with no vector (X42)."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        p.sql("CREATE TABLE docs (id int, tenant int, album int, note text, embedding vector(32), other vector(2) DEFAULT '[1,0]')")
+        p.sql("INSERT INTO docs SELECT i, i % 3000, i % 50, 'n' || i % 7, CASE WHEN i <= 3000 THEN NULL ELSE "
+              "(SELECT array_agg(sin(i * j + j))::vector(32) FROM generate_series(1, 32) j) END FROM generate_series(1, 33000) i")
+        p.sql("CREATE INDEX docs_ix ON docs USING calipers (embedding vector_cosine_ops, tenant, album, id)")
+        p.sql("CREATE TABLE part AS SELECT * FROM docs")
+        p.sql("CREATE INDEX part_ix ON part USING calipers (embedding vector_cosine_ops) WHERE tenant < 3")
+        p.sql("CREATE TABLE parts (LIKE docs) PARTITION BY HASH (id)")
+        for i in range(3):
+            p.sql(f"CREATE TABLE parts{i} PARTITION OF parts FOR VALUES WITH (MODULUS 3, REMAINDER {i})")
+        p.sql("INSERT INTO parts SELECT * FROM docs")
+        p.sql("CREATE INDEX parts_ix ON parts USING calipers (embedding vector_cosine_ops, tenant, album, id)")
+        p.sql("CREATE TABLE asked (t int)")
+        p.sql("INSERT INTO asked VALUES (5), (6), (7)")
+        p.sql("CREATE FUNCTION asks(vquery, vector) RETURNS boolean IMMUTABLE STRICT LANGUAGE sql AS 'SELECT $2 ==> $1'")
+        p.sql("CREATE OPERATOR <== (LEFTARG = vquery, RIGHTARG = vector, FUNCTION = asks, COMMUTATOR = ==>)")
+        p.sql("CREATE TABLE asks_of AS SELECT vquery('a', ARRAY['a'], ARRAY[embedding], 0.2) AS q FROM docs WHERE id IN (9000, 9500)")
+        for t in ("docs", "part", "parts", "asked", "asks_of"):
+            p.sql(f"VACUUM ANALYZE {t}")
+        v = "'[" + ",".join(f"{np.sin(7 * j):.5f}" for j in range(32)) + "]'::vector"
+        d = f"embedding <=> {v}"
+        near = f"ORDER BY {d} LIMIT 10"
+        ask = f"embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}], 0.5)"
+        q9 = "vquery('a', ARRAY['a'], ARRAY[(SELECT embedding FROM docs WHERE id = 9000)], 0.1)"
+        ask9 = f"embedding ==> {q9}"
+        with p.connect() as c:
+            def nodes(sql):
+                """The plan's nodes, all levels."""
+                out, todo = [], [c.execute("EXPLAIN (FORMAT JSON) " + sql).fetchone()[0][0]["Plan"]]
+                while todo:
+                    n = todo.pop()
+                    out.append(n)
+                    todo += n.get("Plans", [])
+                return out
+
+            def whole(ns):
+                """Bitmaps of every page: of a calipers index, with no ==> among the index quals."""
+                return [n for n in ns if n["Node Type"] == "Bitmap Index Scan" and "==>" not in n.get("Index Cond", "")]
+
+            def truth(sql):
+                with c.transaction():
+                    c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                    return c.execute(sql).fetchall()
+
+            def wrong(sql, scan_sql=None):
+                """None if the query gives a scan's distances in order (its own rows' at ties), else both."""
+                got, want = c.execute(sql).fetchall(), truth(scan_sql or sql)
+                same = len(got) == len(want) and all(abs(a[1] - b[1]) < 1e-6 for a, b in zip(got, want))
+                return None if same and got else (got[:3], want[:3], len(got), len(want))
+
+            # name: (query, whether the plan is an ordered scan of the index); {h}: only rows with a vector, for the scan
+            cases = {
+                "a tenant of 10 rows": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 {near}", True),
+                "three ids": (f"SELECT id, {d} FROM docs WHERE {{h}} id IN (4005, 4006, 4007) {near}", True),
+                "ids from a subquery": (f"SELECT id, {d} FROM docs WHERE {{h}} id = ANY (ARRAY(SELECT id FROM docs WHERE note = 'n3')) {near}", True),
+                "two columns": (f"SELECT id, {d} FROM docs WHERE {{h}} album = 7 AND tenant = 57 {near}", True),
+                "a lateral subquery": (f"SELECT x.id, x.d FROM asked, LATERAL (SELECT id, {d} AS d FROM docs WHERE {{h}} tenant = asked.t {near}) x ORDER BY x.d", True),
+                "a join": (f"SELECT id, {d} FROM docs JOIN asked ON tenant = t WHERE {{h}} true {near}", False),
+                "partitions": (f"SELECT id, {d} FROM parts WHERE {{h}} tenant = 7 {near}", True),
+                "a partial index": (f"SELECT id, {d} FROM part WHERE {{h}} tenant < 3 ORDER BY {d} LIMIT 30", False),
+                "==> on another column": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND other ==> vquery('a', ARRAY['a'], ARRAY['[1,0]'::vector], 0.5) {near}", True),
+                "NOT ==>": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND NOT ({ask9}) {near}", True),
+                "an OR whose ==> is of the row's own vector": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND (embedding ==> vquery('a', ARRAY['a'], ARRAY[embedding], 0.1) OR id % 2 = 0) {near}", True),
+                "ALL of an array": (f"SELECT id, {d} FROM docs WHERE {{h}} tenant = 7 AND embedding ==> ALL (ARRAY[vquery('a', ARRAY['a'], ARRAY[{v}], 2)]) {near}", True),
+            }
+            bad = []
+            for name, (sql, scan) in cases.items():
+                ns = nodes(sql.format(h=""))
+                w = wrong(sql.format(h=""), sql.format(h="embedding IS NOT NULL AND"))
+                if w or whole(ns) or (scan and not any(n["Node Type"] == "Index Scan" and "Order By" in n for n in ns)):
+                    bad.append((name, w, [n["Node Type"] for n in ns]))
+            c.execute(f"PREPARE g(int) AS SELECT id, {d} FROM docs WHERE tenant = $1 {near}")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            ns, w = nodes("EXECUTE g(7)"), wrong("EXECUTE g(7)", f"SELECT id, {d} FROM docs WHERE embedding IS NOT NULL AND tenant = 7 {near}")
+            c.execute("RESET plan_cache_mode")
+            if w or whole(ns) or not any(n["Node Type"] == "Index Scan" for n in ns):
+                bad.append(("a generic plan", w, [n["Node Type"] for n in ns]))
+            check("X95 (a): a filter that keeps about LIMIT rows takes no bitmap of the whole table, and gives a scan's rows in order", not bad, f"{bad}")
+            bad = []
+            two = 1 if int(p.one("SHOW server_version_num")) >= 180000 else 2  # (Postgres 18 makes one `==> ANY (ARRAY[...])` of two under OR)
+            for name, sql, arms in (("alone", f"SELECT id, {d} FROM docs WHERE {ask}", 1), ("under OR", f"SELECT id, {d} FROM docs WHERE {ask} OR {ask9}", two),
+                                    ("under OR, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR {ask9} ORDER BY {d}", two),
+                                    ("under OR in an AND, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR (album = 0 AND {ask9}) ORDER BY {d}", 2),
+                                    ("with a filter", f"SELECT id, {d} FROM docs WHERE {ask} AND album = 7", 1), ("with an order", f"SELECT id, {d} FROM docs WHERE {ask} AND album = 7 ORDER BY {d}", 1),
+                                    ("the other way round, under OR in an AND, ordered", f"SELECT id, {d} FROM docs WHERE {ask} OR (album = 0 AND {q9} <== embedding) ORDER BY {d}", 2),
+                                    ("asked by a join, ordered", f"SELECT id, {d} FROM docs JOIN asks_of ON embedding ==> q WHERE album = 7 ORDER BY {d}", 1),
+                                    ("the other way round, ordered", f"SELECT id, {d} FROM docs WHERE {q9} <== embedding AND id > 5 ORDER BY {d}", 1)):
+                with c.transaction():
+                    c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off")
+                    ns, got = nodes(sql), sorted(c.execute(sql).fetchall())
+                found = [n for n in ns if n["Node Type"] == "Bitmap Index Scan" and n["Index Name"] == "docs_ix" and "embedding ==>" in n["Index Cond"]]
+                want = sorted(truth(sql))
+                if [r[0] for r in got] != [r[0] for r in want] or not got or len(found) != arms:
+                    bad.append((name, len(got), len(want), [(n["Node Type"], n.get("Index Cond", "")[:80]) for n in ns]))
+            check("X95 (b): a ==> query keeps its bitmap scans, with a scan's rows", not bad, f"{bad}")
+            bad = []
+            for name, where in (("a filter", "tenant = 7 AND"), ("no filter", ""), ("a ==>", f"{ask} AND")):
+                sql = f"SELECT id, {d} FROM docs WHERE {where} embedding IS NOT NULL ORDER BY {d}, embedding <=> '[1{',0' * 31}]' LIMIT 10"
+                for off in ("SELECT 1", "SET LOCAL enable_seqscan = off"):
+                    try:
+                        with c.transaction():
+                            c.execute(off)
+                            got = c.execute(sql).fetchall()
+                    except psycopg.Error as e:
+                        got = str(e)[:200]
+                    if got != truth(sql) or not got:
+                        bad.append((name, off, got))
+            check("X95 (c): an order by two distances gives a scan's rows", not bad, f"{bad}")
+            with c.transaction():
+                c.execute("SET LOCAL enable_seqscan = off")
+                got = c.execute("SELECT count(*) FROM docs WHERE tenant = 7").fetchone()[0]
+            check("X95 (d): a count by a filter column with enable_seqscan off counts the rows with no vector", got == 11, f"{got}")
+    finally:
+        p.destroy()
+
+
+def t_x96_rows_of_a_search():
+    """X96: the planner's estimate of the rows `==>` keeps, asked of a sample of the index's rows (up to 0.6.0: 1 in 1,000 for every query).
+    30,000 rows about 300 centers, 1 in 10 with no vector, and 20,000 rows of sets of 1 to 4 vectors. (a) The estimate against the count:
+    within a factor of 1.6 where 300 rows or more match, at most 60 where fewer do; for one name, AND, OR, AND NOT, AT LEAST and ANY of an
+    array, on vectors, on sets, on a partition and in a partial index. (b) Where the index cannot tell, the old guess, and no error: a
+    generic plan, a role under row security, no index, a query of another dimension, no cache on the node; a NULL query keeps no row.
+    (c) The plan follows: the first ten ids of a common name by the b-tree on id, of a rare one by this index; and the same rows either way."""
+    p = Node("pri", 28999).init().start()
+    extensions(p)
+    try:
+        rng = np.random.default_rng(96)
+        centers = rng.normal(size=(300, 32))
+        weight = 1 / np.arange(1, 301)
+        weight /= weight.sum()
+        near = lambda k: centers[k] + rng.normal(size=32) * 0.25
+        lit = lambda v: "'[" + ",".join(f"{x:.4f}" for x in v) + "]'::vector"
+        p.sql("CREATE TABLE docs (id int, part int, embedding vector(32)); CREATE TABLE sets (id int, faces vector(32)[])")
+        with p.connect() as c:
+            with c.cursor().copy("COPY docs FROM STDIN") as cp:
+                for i, k in enumerate(rng.choice(300, size=30_000, p=weight)):
+                    cp.write_row((i, i % 2, None if i % 10 == 9 else lit(near(k))[1:-9]))
+            with c.cursor().copy("COPY sets FROM STDIN") as cp:
+                for i in range(20_000):
+                    ks = rng.choice(300, size=rng.integers(1, 5), p=weight, replace=False)
+                    cp.write_row((i, "{" + ",".join('"' + lit(near(k))[1:-9] + '"' for k in ks) + "}"))
+            for sql in ("CREATE TABLE parts (LIKE docs) PARTITION BY LIST (part)", "CREATE TABLE parts0 PARTITION OF parts FOR VALUES IN (0)", "CREATE TABLE parts1 PARTITION OF parts FOR VALUES IN (1)",
+                        "INSERT INTO parts SELECT * FROM docs", "CREATE TABLE half AS SELECT * FROM docs", "CREATE TABLE bare AS SELECT * FROM docs", "CREATE TABLE secret AS SELECT * FROM docs",
+                        "CREATE INDEX docs_ix ON docs USING calipers (embedding vector_cosine_ops)", "CREATE INDEX docs_id ON docs (id)", "CREATE INDEX parts_ix ON parts USING calipers (embedding vector_cosine_ops)",
+                        "CREATE INDEX half_ix ON half USING calipers (embedding vector_cosine_ops) WHERE part = 0", "CREATE INDEX secret_ix ON secret USING calipers (embedding vector_cosine_ops)",
+                        "CREATE INDEX sets_ix ON sets USING calipers (faces vector_set_cosine_ops)", "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", "CREATE POLICY own ON secret USING (part = 0)",
+                        "CREATE ROLE reader", "GRANT SELECT ON secret TO reader", "VACUUM ANALYZE"):
+                c.execute(sql)
+
+            def ask(col, text, ks, r=0.25, d=32, kind="vquery"):
+                names = [chr(97 + i) for i in range(len(ks))]
+                return f"{col} ==> {kind}('{text}', ARRAY{names}, ARRAY[{','.join(lit(centers[k][:d]) for k in ks)}], {r})"
+
+            def rows(table, cond):
+                return c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM {table} WHERE {cond}").fetchone()[0][0]["Plan"]["Plan Rows"]
+
+            bad, seen = [], []
+            for table, cond in [("docs", ask("embedding", "a", [k], r)) for k in (0, 3, 40, 200) for r in (0.02, 0.1, 0.3)] + [
+                    ("docs", ask("embedding", "a", [0], 1.0)), ("docs", ask("embedding", "a", [0], 2.0)), ("docs", ask("embedding", "a OR b", [0, 1])), ("docs", ask("embedding", "a AND NOT b", [0, 1])),
+                    ("docs", ask("embedding", "a AND b", [0, 1], 0.9)), ("docs", ask("embedding", "AT LEAST 2 OF [a, b, c]", [0, 1, 2], 0.9)),
+                    ("docs", ask("embedding", "a", [0]).replace("==> ", "==> ANY (ARRAY[") + ", " + ask("", "a", [5])[5:] + "])"),
+                    ("parts", "part = 1 AND " + ask("embedding", "a", [0])), ("half", "part = 0 AND " + ask("embedding", "a", [0])),
+                    *[("sets", ask("faces", "a", [k])) for k in (0, 3, 40, 200)], ("sets", ask("faces", "a AND b", [0, 1])), ("sets", ask("faces", "a OR b", [0, 1])),
+                    ("sets", ask("faces", "a AND NOT b", [0, 1])), ("sets", ask("faces", "AT LEAST 2 OF [a, b, c]", [0, 1, 2]))]:
+                n, got = c.execute(f"SELECT count(*) FROM {table} WHERE {cond}").fetchone()[0], rows(table, cond)
+                seen.append((n, got))
+                if not (n / 1.6 <= got <= n * 1.6 if n >= 300 else got <= 60 or got <= 1.6 * n):
+                    bad.append((table, cond[:60], n, got))
+            check("X96 (a): the estimate of the rows ==> keeps is near the count", not bad and max(n for n, _ in seen) > 20_000 and min(n for n, _ in seen) < 60, f"{bad}; (count, estimate): {seen}")
+            # (1 in 1,000 of the rows, rounded; of half of them where a policy or a partition keeps half)
+            guess, bad = (28, 32), []
+            common = ask("embedding", "a", [0])
+            v = common.split("ARRAY[")[2].split("]'::vector]")[0] + "]'::vector"
+            c.execute(f"PREPARE g(float8) AS SELECT id FROM docs WHERE embedding ==> vquery('a', ARRAY['a'], ARRAY[{v}], $1)")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            for name, got, want in (("a generic plan", c.execute("EXPLAIN (FORMAT JSON) EXECUTE g(0.25)").fetchone()[0][0]["Plan"]["Plan Rows"], guess), ("no index", rows("bare", common), guess),
+                                    ("another dimension", rows("docs", ask("embedding", "a", [0], d=16)), guess), ("a Euclidean query", rows("docs", ask("embedding", "a", [0], kind="vquery_l2")), guess),
+                                    ("a NULL query", rows("docs", "embedding ==> NULL::vquery"), (0, 1))):
+                if not want[0] <= got <= want[1]:
+                    bad.append((name, got))
+            c.execute("RESET plan_cache_mode")
+            owner = rows("secret", common)
+            c.execute("SET ROLE reader")
+            under = rows("secret", common)
+            c.execute("RESET ROLE")
+            if not (10 <= under <= 16 and owner > 1000):
+                bad.append(("row security", under, owner))
+        p.stop()
+        shutil.rmtree(p.dir / "pg_calipers")
+        p.start()
+        with p.connect() as c:
+            got = c.execute(f"EXPLAIN (FORMAT JSON) SELECT id FROM docs WHERE {common}").fetchone()[0][0]["Plan"]["Plan Rows"]
+            n = c.execute(f"SELECT count(*) FROM docs WHERE {common}").fetchone()[0]
+            if not guess[0] <= got <= guess[1] or n < 1000:
+                bad.append(("no cache on the node", got, n))
+        check("X96 (b): where the index cannot tell, the old guess stands, with no error", not bad, f"{bad}; under row security {under}, for the owner {owner}")
+        with p.connect() as c:
+            c.execute("SELECT calipers_rebuild('docs_ix'::regclass)")  # (which waits: the worker may still be making the cache)
+            bad, plans = [], {}
+            for name, k, want in (("common", 0, "docs_id"), ("rare", 280, "docs_ix")):
+                sql = f"SELECT id FROM docs WHERE {ask('embedding', 'a', [k], 0.2)} ORDER BY id LIMIT 10"
+                plans[name] = str(c.execute("EXPLAIN " + sql).fetchall())
+                got = c.execute(sql).fetchall()
+                with c.transaction():
+                    c.execute("SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off")
+                    truth = c.execute(sql).fetchall()
+                if want not in plans[name] or got != truth or not got:
+                    bad.append((name, got, truth, plans[name]))
+            check("X96 (c): the first ids of a common name come by the b-tree on id, of a rare name by this index", not bad, f"{bad}")
+    finally:
+        p.destroy()
+
+
+def t_x97_names_from_a_table():
+    """X97: `vquery(query, dictionary, radius)` looks its names up once for all rows of a statement (up to 0.6.0: once a row, some 60 us
+    each). (a) A filter over 3,000 rows calls the lookup a few times, and gives the rows that the vectors written out give; so does a query
+    that differs from row to row. (b) What it remembers ends with the snapshot: the dictionary changed between two calls of one expression
+    of a PL/pgSQL loop, and by another session; a role that may not read the dictionary gets an error after one that may. (c) An update of
+    the extension from 0.6.0 makes what a new install makes (skipped where this install has no script of 0.6.0)."""
+    p = Node("pri", 28999).init(conf="track_functions = 'all'\n").start()
+    extensions(p)
+    try:
+        p.sql("CREATE TABLE people (name text PRIMARY KEY, embedding vector(3)); CREATE TABLE photos (id int, who text, face vector(3)); CREATE ROLE guest")
+        p.sql("INSERT INTO people VALUES ('ann', '[1,0,0]'), ('bob', '[0,1,0]'), ('eve', '[0,0,1]')")
+        p.sql("INSERT INTO photos SELECT i, (ARRAY['ann', 'bob', 'eve'])[1 + i % 3], ARRAY[(i % 3 = 0)::int + 0.01 * random(), (i % 3 = 1)::int, (i % 3 = 2)::int]::vector FROM generate_series(1, 3000) i")
+        with p.connect() as c:
+            calls = lambda: c.execute("SELECT coalesce(sum(calls), 0) FROM pg_stat_xact_user_functions WHERE funcname = 'calipers_vquery_lookup'").fetchone()[0]
+            with c.transaction():
+                got = c.execute("SELECT id FROM photos WHERE face ==> vquery('ann OR bob', 'people', 0.2) ORDER BY id").fetchall()
+                once = calls()
+            want = c.execute("SELECT id FROM photos WHERE face ==> vquery('ann OR bob', ARRAY['ann', 'bob'], ARRAY['[1,0,0]', '[0,1,0]']::vector[], 0.2) ORDER BY id").fetchall()
+            own = c.execute("SELECT count(*), count(*) FILTER (WHERE face ==> vquery(who, 'people', 0.2)), count(*) FILTER (WHERE face ==> vquery(CASE WHEN id % 2 = 0 THEN who ELSE 'ann' END, 'people', 0.2)) FROM photos").fetchone()
+            check("X97 (a): the names are looked up a few times a statement, and the rows are those of the vectors written out", got == want and len(got) == 2000 and once <= 3 and own == (3000, 3000, 2000),
+                  f"{len(got)} rows of {len(want)}, {once} lookups; a query of each row's own: {own}")
+            c.execute("""CREATE FUNCTION steps() RETURNS text[] LANGUAGE plpgsql AS $$ DECLARE got text[]; q vquery; BEGIN
+                FOR i IN 1..4 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    got := got || (q.vectors[1])::text;
+                    IF i = 2 THEN UPDATE people SET embedding = '[0.5,0.5,0]' WHERE name = 'ann'; END IF;
+                END LOOP;
+                RETURN got; END $$""")
+            steps = c.execute("SELECT steps()").fetchone()[0]
+            c.execute("""CREATE PROCEDURE watch(INOUT got text[] DEFAULT '{}') LANGUAGE plpgsql AS $$ DECLARE q vquery; BEGIN
+                FOR i IN 1..40 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    got := got || (q.vectors[1])::text;
+                    COMMIT;
+                    PERFORM pg_sleep(0.05);
+                END LOOP; END $$""")
+            other = threading.Timer(0.8, lambda: p.sql("UPDATE people SET embedding = '[0,0.5,0.5]' WHERE name = 'ann'"))
+            other.start()
+            seen = c.execute("CALL watch()").fetchone()[0]
+            other.join()
+            c.execute("""CREATE PROCEDURE turns() LANGUAGE plpgsql AS $$ DECLARE q vquery; BEGIN
+                FOR i IN 1..2 LOOP
+                    q := vquery('ann', 'people', 0.2);
+                    SET LOCAL ROLE guest;
+                END LOOP; END $$""")
+            try:
+                c.execute("CALL turns()")
+                denied = "no error"
+            except psycopg.Error as e:
+                denied = str(e).split("\n")[0]
+            c.execute("RESET ROLE")
+            c.execute("""CREATE FUNCTION undone() RETURNS text[] LANGUAGE plpgsql AS $$ DECLARE got text[]; q vquery; BEGIN
+                FOR i IN 1..3 LOOP
+                    BEGIN
+                        IF i = 2 THEN UPDATE people SET embedding = '[1,1,1]' WHERE name = 'ann'; END IF;
+                        q := vquery('ann', 'people', 0.2);
+                        got := got || (q.vectors[1])::text;
+                        IF i = 2 THEN RAISE division_by_zero; END IF;
+                    EXCEPTION WHEN division_by_zero THEN NULL;
+                    END;
+                END LOOP;
+                RETURN got; END $$""")
+            undone = c.execute("SELECT undone()").fetchone()[0]
+            check("X97 (b): a changed dictionary is read again, also after a rollback to a savepoint, and a role that may not read it is refused", undone == ["[0,0.5,0.5]", "[1,1,1]", "[0,0.5,0.5]"] and steps == ["[1,0,0]"] * 2 + ["[0.5,0.5,0]"] * 2 and seen[0] == "[0.5,0.5,0]" and seen[-1] == "[0,0.5,0.5]" and "permission denied" in denied,
+                  f"{steps}; {[seen[0], seen[-1]]}; {undone}; {denied}")
+        if not p.one("SELECT count(*) FROM pg_available_extension_versions WHERE name = 'pg_calipers' AND version = '0.6.0'"):
+            return skip("X97 (c)", "no script of pg_calipers 0.6.0 in this install")
+        made = {}
+        for db, how in (("fresh", "CREATE EXTENSION pg_calipers"), ("updated", "CREATE EXTENSION pg_calipers VERSION '0.6.0'; ALTER EXTENSION pg_calipers UPDATE")):
+            p.sql(f"CREATE DATABASE {db}")
+            p.sql(f"CREATE EXTENSION vector; CREATE SCHEMA cal; {how.replace('EXTENSION pg_calipers', 'EXTENSION pg_calipers SCHEMA cal', 1)}", db=db)
+            made[db] = p.sql("""SELECT 'version', extversion, '', '' FROM pg_extension WHERE extname = 'pg_calipers'
+                UNION ALL SELECT 'function', oid::regprocedure::text, md5(row(prosrc, probin, provolatile, proisstrict, proparallel, procost, prosecdef, proconfig, prolang, prorettype::regtype, proargnames, pg_get_function_sqlbody(oid))::text),
+                                 coalesce(proacl::text, '') FROM pg_proc WHERE pronamespace = 'cal'::regnamespace
+                UNION ALL SELECT 'operator', oid::regoperator::text, oprrest::regproc::text, oprjoin::regproc::text FROM pg_operator WHERE oprnamespace = 'cal'::regnamespace
+                UNION ALL SELECT 'member', regexp_replace(pg_describe_object(classid, objid, objsubid), '\\d{5,}', '#'), '', '' FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e'
+                              AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_calipers') ORDER BY 1, 2, 3""", db=db)
+        differ = set(made["fresh"]) ^ set(made["updated"])
+        check("X97 (c): an update from 0.6.0 makes what a new install makes", not differ and len(made["fresh"]) > 60, f"{len(made['fresh'])} objects; {sorted(differ)[:6]}")
+    finally:
+        p.destroy()
+
+
+def t_x98_words_and_faces():
+    """X98: one query over the words and the faces of a photo, with pg_bitbm25 beside pg_calipers (ONCE_BOTH; skipped without one). 30,000
+    photos of 6 words and 1 to 3 faces; the truth is worked out here. (a) Words AND faces, words OR faces: the plan reads both indexes,
+    and the rows are right; counted, ranked by the words' score, and over the nearest scenes, the answers are right too, whatever the
+    plan; so is a NOT within the faces' query. (b) The same after deletes, updates and inserts that no fold has seen, and after a REINDEX of both. (c) A ranked search with a
+    face of 1 photo in 5 does not make a list of all photos with that face (0.6.0 did, for want of an estimate). (AND NOT of a face runs
+    with bitbm25.enable_index_probe off: pg_bitbm25 0.1.1 drops the NOT of a condition another index answers, and gives wrong rows. A NOTE
+    says whether the one here still does.)"""
+    both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
+    if not has_both(both):
+        return skip("X98", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
+    rng = np.random.default_rng(98)
+    people = rng.normal(size=(200, 32))
+    words = [f"w{i}" for i in range(300)]
+    zipf = lambda n: (lambda w: w / w.sum())(1 / np.arange(1, n + 1) ** 0.8)
+    pw, pp = zipf(300), zipf(200)
+    lit = lambda v: "[" + ",".join(f"{x:.4f}" for x in v) + "]"
+    photos = {}
+
+    def photo(i):
+        who = [int(k) for k in rng.choice(200, size=rng.integers(1, 4), p=pp, replace=False)]
+        said = [words[k] for k in rng.choice(300, size=6, p=pw, replace=False)]
+        scene = np.round(rng.normal(size=32), 4)  # (as `lit` writes it, so that the order by distance here is the server's)
+        photos[i] = (set(said), set(who), scene)
+        return i, " ".join(said), "{" + ",".join('"' + lit(people[k] + rng.normal(size=32) * 0.05) + '"' for k in who) + "}", lit(scene)
+
+    p = Node("both", 28983, bin=both).init().start()
+    try:
+        with p.connect() as c:
+            for sql in ("CREATE EXTENSION vector", "CREATE EXTENSION pg_calipers", "CREATE EXTENSION pg_bitbm25", "CREATE TABLE people (name text PRIMARY KEY, embedding vector(32))",
+                        "CREATE TABLE photos (id int PRIMARY KEY, caption text, faces vector(32)[], scene vector(32))"):
+                c.execute(sql)
+            for k, v in enumerate(people):
+                c.execute("INSERT INTO people VALUES (%s, %s::vector)", (f"p{k}", lit(v)))
+            with c.cursor().copy("COPY photos FROM STDIN") as cp:
+                for i in range(30_000):
+                    cp.write_row(photo(i))
+            for sql in ("CREATE INDEX photos_words ON photos USING bitbm25 (caption)", "CREATE INDEX photos_faces ON photos USING calipers (faces vector_set_cosine_ops)",
+                        "CREATE INDEX photos_scene ON photos USING calipers (scene vector_cosine_ops)", "VACUUM ANALYZE photos"):
+                c.execute(sql)
+            face = lambda text: f"faces ==> vquery('{text}', 'people', 0.1)"
+            q = np.round(rng.normal(size=32), 4)
+            cos = lambda s: 1 - float(np.dot(s, q) / np.linalg.norm(s) / np.linalg.norm(q))
+
+            def look(when):
+                bad = []
+                truth = lambda f: {i for i, (said, who, _) in photos.items() if f(said, who)}
+                for name, cond, f, one in (("rare AND rare", "caption ==> 'w50' AND " + face("p9"), lambda s, w: "w50" in s and 9 in w, True),
+                                           ("AND, of queries", "caption ==> 'w3 AND NOT w1' AND " + face("p1 AND p2"), lambda s, w: "w3" in s and "w1" not in s and {1, 2} <= w, True),
+                                           ("NOT among the faces", "caption ==> 'w3' AND " + face("p1 AND NOT p2"), lambda s, w: "w3" in s and 1 in w and 2 not in w, False),
+                                           ("OR", "caption ==> 'w200 AND w7' OR " + face("p150"), lambda s, w: {"w200", "w7"} <= s or 150 in w, True),
+                                           ("common AND common", "caption ==> 'w0' AND " + face("p0"), lambda s, w: "w0" in s and 0 in w, False),
+                                           ("AND NOT", "caption ==> 'w20' AND NOT " + face("p0"), lambda s, w: "w20" in s and 0 not in w, False)):
+                    c.execute(f"SET bitbm25.enable_index_probe = {'off' if name == 'AND NOT' else 'on'}")
+                    want = truth(f)
+                    got = [r[0] for r in c.execute(f"SELECT id FROM photos WHERE {cond}").fetchall()]
+                    count = c.execute(f"SELECT count(*) FROM photos WHERE {cond}").fetchone()[0]
+                    near = [r[0] for r in c.execute(f"SELECT id FROM photos WHERE {cond} ORDER BY scene <=> '{lit(q)}' LIMIT 10").fetchall()]
+                    plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN SELECT id FROM photos WHERE {cond}").fetchall())
+                    nearest = sorted(want, key=lambda i: cos(photos[i][2]))[:10]
+                    if set(got) != want or len(got) != len(want) or count != len(want) or not want or near != nearest or (one and not ("photos_words" in plan and "photos_faces" in plan)):
+                        bad.append((when, name, len(got), count, len(want), near[:3], plan if one else ""))
+                c.execute("RESET bitbm25.enable_index_probe")
+                want = truth(lambda s, w: ("w2" in s or "w5" in s) and 0 in w)
+                cond = "caption ==> 'w2 OR w5' AND " + face("p0")
+                sql = f"SELECT id, bitbm25.score(ctid) AS s FROM photos WHERE {cond} ORDER BY s DESC, id LIMIT 10"
+                got = c.execute(sql).fetchall()
+                every = c.execute("SELECT id, bitbm25.score(ctid) AS s FROM photos WHERE caption ==> 'w2 OR w5' ORDER BY s DESC, id").fetchall()
+                top = [r for r in every if r[0] in want][:10]
+                if [r[0] for r in got] != [r[0] for r in top] or len(got) != 10:
+                    bad.append((when, "ranked", got, top))
+                return bad, "\n".join(r[0] for r in c.execute("EXPLAIN " + sql).fetchall())
+
+            bad, ranked = look("built")
+            check("X98 (a): words with faces: a plan that reads both indexes, and right answers", not bad, f"{bad[:3]}")
+            c.execute("SET bitbm25.enable_index_probe = on")
+            got = sorted(r[0] for r in c.execute("SELECT id FROM photos WHERE caption ==> 'w20' AND NOT " + face("p0")).fetchall())
+            want = sorted(i for i, (said, who, _) in photos.items() if "w20" in said and 0 not in who)
+            if got and got != want:
+                bad.append(("NOT with index probes on", len(got), len(want)))  # (its known fault gives no row at all: anything else is new)
+            print(f"NOTE  X98: words AND NOT a face, bitbm25.enable_index_probe on: {'right' if got == want else f'WRONG, a fault of pg_bitbm25: {len(got)} rows of {len(want)}'}", flush=True)
+            c.execute("DELETE FROM photos WHERE id % 11 = 0")
+            for i in [i for i in photos if i % 11 == 0]:
+                del photos[i]
+            for i in range(1, 30_000, 97):
+                if i in photos:
+                    c.execute("UPDATE photos SET caption = %s, faces = %s::vector[], scene = %s::vector WHERE id = %s", (lambda r: (*r[1:], r[0]))(photo(i)))
+            for i in range(30_000, 30_300):
+                c.execute("INSERT INTO photos VALUES (%s, %s, %s::vector[], %s::vector)", photo(i))
+            other = bad
+            bad, ranked2 = look("after writes")
+            bad += other
+            c.execute("REINDEX TABLE photos")
+            c.execute("VACUUM ANALYZE photos")
+            again, ranked3 = look("after REINDEX")
+            bad += again
+            check("X98 (b): the same after writes, and after a REINDEX", not bad, f"{bad[:3]}")
+            check("X98 (c): a ranked search checks its own rows for a common face, and does not list all of that face's", all("photos_words" in r and "photos_faces" not in r for r in (ranked, ranked2, ranked3)), f"{ranked}; {ranked2}; {ranked3}")
+    finally:
+        p.destroy()
+
+
+def t_x99_sets_and_hidden_rows():
+    """X99: an approximate search of an index of sets for more rows than the table has, some of them deleted and not yet vacuumed. The
+    search widened by the few hidden rows it met each time, though it counts vectors and there are many to a row: thousands of searches,
+    over a minute for one row of 2,000 (the fuzzer's find, in CI's first run). (a) A MaxSim scan at calipers.probes 1 and (b) a search by one
+    vector make at most 12 searches a query vector, and give rows of the table in order."""
+    p = Node("pri", 28999).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        rng = np.random.default_rng(99)
+        lit = lambda v: "[" + ",".join(f"{x:.4f}" for x in v) + "]"
+        members = lambda vs: "{" + ",".join('"' + lit(v) + '"' for v in vs) + "}"
+        pg18 = int(p.one("SHOW server_version_num")) >= 180000  # (Postgres 17 has no hook to print an index's own lines in EXPLAIN: there the time alone)
+        with p.connect() as c:
+            c.execute("CREATE TABLE docs (id int, tenant int, v halfvec(32)[])")
+            with c.cursor().copy("COPY docs FROM STDIN") as cp:
+                for i in range(2000):
+                    cp.write_row((i, i % 5, members(rng.normal(size=(6, 32)) + rng.normal(size=32))))
+            c.execute("CREATE INDEX docs_v ON docs USING calipers (v halfvec_set_l2_ops) WITH (lists = 2)")
+            c.execute("VACUUM ANALYZE docs")
+            c.execute("DELETE FROM docs WHERE id % 97 = 0")
+            c.execute("SET enable_seqscan = off; SET enable_sort = off; SET calipers.probes = 1; SET calipers.hedge = 0; SET statement_timeout = '60s'; SET calipers.k = 1990")
+            c.execute("SET calipers.inject_fault = 'maxsim_streams'")  # (a MaxSim scan keeps to its streams, where it would read the table: with a filter column it can)
+            for name, query, op, vectors in (("(a) MaxSim", f"'{members(rng.normal(size=(4, 32)))}'::halfvec(32)[]", "<<->>", 4), ("(b) one vector", f"'{lit(rng.normal(size=32))}'::halfvec(32)", "<->", 1)):
+                sql = f"SELECT id, v {op} {query} AS d FROM docs WHERE tenant + 0 = 3 ORDER BY v {op} {query} LIMIT 10"
+                t0 = time.time()
+                try:
+                    plan = c.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql).fetchone()[0][0]["Plan"]
+                    rows = c.execute(sql).fetchall()
+                except psycopg.errors.QueryCanceled:
+                    plan, rows = {}, []
+                took = time.time() - t0
+                scan = plan.get("Plans", [{}])[0]
+                searches = [v for k, v in scan.items() if k == "Calipers Searches"]
+                ok = len(rows) == len({r[0] for r in rows}) == 10 and [r[1] for r in rows] == sorted(r[1] for r in rows) and "Index" in str(scan.get("Node Type")) and all(r[0] % 97 and r[0] % 5 == 3 for r in rows)
+                check(f"X99 {name}: a search for more rows than there are, with rows deleted, is a few searches", ok and took < 5 and (not pg18 or len(searches) == 1 and searches[0] <= 12 * vectors),
+                      f"{len(rows)} rows, {took:.2f} s, searches {searches}, {[(k, v) for k, v in scan.items() if 'alipers' in k][:6]}, {str(scan)[:200]}")
+    finally:
+        p.destroy()
+
+def t_x100_zero_query():
+    """X100: a zero query under cosine. No row has a distance to it (NaN), and pgvector's indexes give LIMIT rows all the same; up to 0.6.0
+    this one gave none. (a) The rows come, each once, with NaN, and pass the filters: exact, at calipers.probes 1, from unfolded rows,
+    through a filter of the index and another, by a cursor, past an OFFSET, from a partition, on a node with no cache, and in full where
+    the LIMIT is larger than the table; ten filters on the distance keep what a read of the table keeps. (b) calipers_verify, calipers_measure_recall and
+    calipers_calibrate leave a zero query out."""
+    p = Node("pri", 28999).init(conf="autovacuum = off").start()
+    extensions(p)
+    try:
+        bad, zero = [], "'[" + ",".join(["0"] * 16) + "]'"
+        near = f"ORDER BY v <=> {zero}"
+        with p.connect() as c:
+            c.execute("CREATE TABLE docs (id int, tenant int, v vector(16))")
+            c.execute("INSERT INTO docs SELECT i, i % 5, (SELECT array_agg(sin(i * 0.7 + j * j) + cos(i * 0.013 * j)) FROM generate_series(1, 16) j)::vector FROM generate_series(1, 5000) i")
+            c.execute("CREATE TABLE parts (LIKE docs) PARTITION BY LIST (tenant)")
+            for k in range(5):
+                c.execute(f"CREATE TABLE parts{k} PARTITION OF parts FOR VALUES IN ({k})")
+            c.execute("INSERT INTO parts SELECT * FROM docs")
+            c.execute("CREATE INDEX docs_v ON docs USING calipers (v vector_cosine_ops, tenant) WITH (lists = 20)")
+            c.execute("CREATE INDEX parts_v ON parts USING calipers (v vector_cosine_ops)")
+            c.execute("INSERT INTO docs SELECT id + 5000, tenant, v FROM docs WHERE id <= 100")
+            c.execute("INSERT INTO docs VALUES (9001, 1, NULL), (9002, 1, '[" + ",".join(["0"] * 16) + "]')")  # (neither is in the index)
+            c.execute("VACUUM ANALYZE docs, parts")
+            c.execute("INSERT INTO docs SELECT id + 6000, tenant, v FROM docs WHERE id <= 100")
+
+            def ask(name, want, sql, sets="", passes=lambda t: True):
+                c.execute("BEGIN")
+                c.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off; " + sets)
+                plan = str(c.execute("EXPLAIN " + sql).fetchall())
+                rows = c.execute(sql).fetchall()
+                c.execute("COMMIT")
+                ids = [r[0] for r in rows]
+                if len(ids) != want or len(set(ids)) != want or any(r[1] == r[1] for r in rows) or not all(passes(r[2]) for r in rows) or "Index Scan using" not in plan:
+                    bad.append((name, want, len(ids), len(set(ids)), rows[:2], plan[:120]))
+            for name, sets in (("exact", ""), ("probes 1", "SET LOCAL calipers.probes = 1;"), ("k 1", "SET LOCAL calipers.k = 1;")):
+                ask(name, 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 10", sets)
+                ask(name + ", a tenant", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE tenant = 3 {near} LIMIT 10", sets, lambda t: t == 3)
+                ask(name + ", another filter", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE id % 7 = 2 {near} LIMIT 10", sets)
+            ask("a filter that keeps few", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE id % 500 = 2 {near} LIMIT 10")
+            ask("past an OFFSET", 5, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 5 OFFSET 300")
+            ask("the whole table", 5200, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 9000")
+            ask("partitions", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM parts {near} LIMIT 10")
+            ask("a bound", 0, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE v <=> {zero} < 0.9 {near} LIMIT 10")
+            # (Postgres takes NaN as above every number, so some filters on the distance keep all rows: as many as a read of the table gives)
+            d, kept = f"(v <=> {zero})", []
+            for cond in (f"1 - {d} > 0.79", f"1 - {d} >= 0.79", f"0.79 < 1 - {d}", f"{d} > 0.2", f"{d} <= 'NaN'", f"- {d} > -0.2",
+                         f"{d} <= 0.2", f"{d} < 'NaN'", f"{d} - 1 < 0.2", f"1 - {d} < 0.79"):
+                want = c.execute(f"SELECT count(*) FROM (SELECT 1 FROM docs WHERE {cond} ORDER BY {d} + 0 LIMIT 10) s").fetchone()[0]
+                kept.append(want)
+                ask(cond.replace(zero, "zero"), want, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE {cond} {near} LIMIT 10")
+            if kept != [10] * 6 + [0] * 4:
+                bad.append(("the table's own counts", kept))
+            t0 = time.time()
+            c.execute("SET enable_seqscan = off")
+            verify = c.execute("SELECT \"check\", ok, detail FROM calipers_verify('docs_v', 5200)").fetchall()
+            some = "ARRAY(SELECT v FROM docs WHERE id BETWEEN 1 AND 150)"
+            alone = c.execute(f"SELECT measured, recall FROM calipers_measure_recall('docs_v', 0.9, {some})").fetchone()
+            beside = c.execute(f"SELECT measured, recall FROM calipers_measure_recall('docs_v', 0.9, {some} || {zero}::vector(16))").fetchone()
+            tables = []
+            for more in ("", f" || {zero}::vector(16)"):
+                c.execute(f"SELECT calipers_calibrate('docs_v', {some}{more})")
+                tables.append(c.execute("SELECT array_agg(r::text) FROM calipers_recall('docs_v'::regclass) r").fetchone()[0])
+        p.stop()
+        shutil.rmtree(p.dir / "pg_calipers")
+        p.start()
+        with p.connect() as c:
+            ask("no cache on the node", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 10")
+        check("X100 (a): a zero query under cosine gives rows with NaN for a distance, as pgvector's indexes do", not bad, f"{bad[:4]}")
+        check("X100 (b): the functions that measure an index leave a zero query out", all(r[1] is not False for r in verify) and any(r[1] for r in verify) and alone == beside and alone[0] == 150 and tables[0] == tables[1],
+              f"{verify}; {alone}, {beside}; {[t[:2] for t in tables]}; {time.time() - t0:.0f} s")
+    finally:
+        p.destroy()
+
 TESTS = {name[2:]: f for name, f in globals().items() if name.startswith("t_")}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(TESTS)
+    if want[0] == "--part":
+        part, parts = map(int, want[1].split("/"))
+        want = list(TESTS)[part - 1::parts]
     for name in want:
         t0 = time.time()
         try:
@@ -15153,4 +15725,8 @@ if __name__ == "__main__":
         node.destroy()
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed" + (f", {len(skipped)} skipped" if skipped else ""))
-    sys.exit(1 if failed else 0)
+    # (ONCE_SKIPS: the tests this run may skip, by name. With it set, another skip fails the run, so that a machine that lacks
+    # something a test needs does not look like one where the test passed.)
+    if (may := os.environ.get("ONCE_SKIPS")) is not None and (lost := [test for test, _ in skipped if test not in may.split(",")]):
+        sys.exit(f"skipped, and not in ONCE_SKIPS: {lost}")
+    sys.exit(1 if failed or not results else 0)

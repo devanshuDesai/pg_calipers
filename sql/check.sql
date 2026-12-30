@@ -1015,7 +1015,7 @@ CREATE INDEX calipers_cancel_l2 ON calipers_cancel USING calipers (embedding) WI
 SELECT extract(epoch FROM clock_timestamp() - :'build_t0') AS built_in \gset
 -- (A whole build outlasts the timeout by far, so the cancel came in the middle of it.)
 CREATE FUNCTION pg_temp.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
-BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+BEGIN IF ok IS NOT TRUE THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
 SELECT pg_temp.check(:cancelled_after <= 2.5 AND :built_in >= :cancelled_after + 1.5,
   format('a cancel 1.5 s into CREATE INDEX ended it %s s in; a whole build takes %s s', round(:cancelled_after::numeric, 2), round(:built_in::numeric, 2))) AS cancel;
 SELECT count(*) AS stray_temporary_files FROM pg_ls_dir('pg_calipers/' || (SELECT oid FROM pg_database WHERE datname = current_database())) f WHERE f LIKE '%tmp%';

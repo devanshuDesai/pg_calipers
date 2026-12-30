@@ -65,6 +65,19 @@ The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, b
 
 So use the shorter form only where a few hundred rows match at most. The same `id = ANY (...)` form takes the rows of any other index as the filter, such as one of PostGIS.
 
+## Rows with a word and a vector near a name
+
+`==>` is an operator of both extensions: on text, pg_bitbm25 answers it, and on a column of vector sets (`vector[]`), pg_calipers does. One query can use both, and Postgres
+reads both indexes in one plan:
+
+```sql
+SELECT id FROM photos WHERE caption ==> 'beach' AND faces ==> vquery('ann', 'people', 0.4);
+```
+
+**Do not write `AND NOT` before the `faces` condition in such a query, unless you first run `SET bitbm25.enable_index_probe = off`.** With the setting on, its default, pg_bitbm25 0.1.1 can
+lose the `NOT`, and the query then gives wrong rows. This is a fault of pg_bitbm25, not yet corrected there. `NOT` inside one `vquery` (`'ann AND NOT bob'`) is not affected.
+`tests/once.py` X98 checks both forms, the `AND NOT` with the setting off.
+
 ## Operations
 
 - **Backup, standbys, recovery.** Both indexes are written to the WAL and work with `pg_basebackup`, streaming replication and point-in-time recovery. Each also keeps

@@ -32,6 +32,7 @@ set's nearest member (`embedding <=> q`) or, with several query vectors, by the 
 distances (`embedding <<=>> qs`, MaxSim), over an index of sets; some with a fault that ends a MaxSim
 scan with one pass over the table, or that keeps it to its streams. One in five of the cases an index can have it in is built without the int16 copy of
 the basis (int16_basis), and three in ten of those without sets keep their vectors in TOAST (every one with FUZZ_TOAST=1).
+With FUZZ_ZERO=1 four queries in ten are zero vectors.
 All are drawn from a random generator of their own, so the other cases stay what their seeds
 made before.
 
@@ -422,6 +423,14 @@ def is_exact(mode):
     return mode["name"] in ("exact", "exact_r1")
 
 
+def every_list(P, mode):
+    """Whether a search in this mode reads every list, and so is exact: calipers.recall over sets too, as no recall is measured for them,
+    and calipers.probes of as many lists as the index was given (not with calipers.maxsim_depth, which ends a MaxSim scan early)."""
+    if mode.get("depth"):
+        return False
+    return is_exact(mode) or bool(P.get("sets")) and mode["name"] == "recall" or mode["name"] == "probes" and bool(P.get("lists")) and mode["probes"] >= P["lists"]
+
+
 def script(P, spec, mode):
     """The statements of one check, in order: dicts with c (connection A or W), sql, role and j (which
     sub-query: a LATERAL's query vector, a prepared statement's execution)."""
@@ -558,7 +567,7 @@ def window_errors(idx, ora, fn, exact):
     return errs
 
 
-def judge(idx, ora, recheck, spec, exact):
+def judge(idx, ora, recheck, spec, exact, whole=False):
     """idx, ora: [(id, d)]; recheck: {id: d} of the returned ids that are visible and pass the WHERE.
     Returns (errors, recall)."""
     errs = []
@@ -577,12 +586,15 @@ def judge(idx, ora, recheck, spec, exact):
         if okey(x) > okey(y):
             errs.append(f"not in ascending order: {x} before {y}")
             break
+    if whole and total and [r[0] for r in idx] != [r[0] for r in ora]:
+        errs.append(f"ids {ids[:20]}, the oracle's {[r[0] for r in ora][:20]}")  # (ordered by id too, and every row there: one right answer)
     held = [r for r in ora if finite(r[1])]
     # The index leaves out rows with a NULL vector and, under cosine, a zero vector (README). Under
     # a zero query every distance is NaN, so rows it holds come out with NaN too: those count
     # against the oracle's NULL/NaN rows, in its order (NaN before NULL; any NaN row equals another).
     nan_out = sum(1 for r in idx if not finite(r[1]))
-    exp = ora if len(idx) == len(ora) else held + [r for r in ora if not finite(r[1])][:nan_out]
+    # (A bitmap scan reads every page of the table, and so must give those rows too: `whole`.)
+    exp = ora if whole or len(idx) == len(ora) else held + [r for r in ora if not finite(r[1])][:nan_out]
     recall = None
     if exact:
         if len(idx) != len(exp):
@@ -617,7 +629,8 @@ def judge(idx, ora, recheck, spec, exact):
                         # set. Seed 2112152622: a zero query under cosine and WITH TIES, where the oracle
                         # put two zero vectors, which the index does not hold, among its first 63 rows)
                         nan_idx = {i for i, d in idx if not finite(d)}
-                        if not nan_idx <= {i for i, d in ora if not finite(d)}:
+                        # (under a zero query, `held` empty, all rows tie: with an OFFSET or a LIMIT any of them may come out)
+                        if held and not nan_idx <= {i for i, d in ora if not finite(d)}:
                             errs.append(f"NaN-distance ids the oracle has not: {sorted(nan_idx - {i for i, d in ora if not finite(d)})[:10]}")
                         a, b = a - nan_idx, b - {i for i, d in exp if not finite(d)}
                     if a != b:
@@ -693,9 +706,9 @@ def known_class(spec, mode, r):
         # (an approximate scan under LIMIT ... WITH TIES that leaves out a row is the same loss of recall)
         m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
-    if mode.get("depth") and errs and all(short(e) for e in errs):
+    if mode.get("depth") and not r.get("bitmap") and errs and all(short(e) for e in errs):
         return "K5 (allowed, README) calipers.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
-    if not is_exact(mode) and not r.get("bitmap") and errs and all(short(e) for e in errs):
+    if r.get("approximate") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
             return "K1 no LIMIT reaches an approximate scan (cursor, Incremental Sort): fewer rows than qualify"
         return "K4 approximate scan under a LIMIT returns fewer rows than qualify"
@@ -870,7 +883,7 @@ class Case:
         for _ in range(rng.choice([1, 2, 3, 4])):
             kind = rng.choices(names, weights)[0]
             for sql in self.change_sql(rng, kind):
-                self.ex(sql, expect_error=(kind in ("reindex",)))
+                self.ex(sql)
 
     def open_b(self, rng):
         """B's open transaction, through the batch's queries: copies of the hot vectors, and updates and
@@ -998,7 +1011,7 @@ class Case:
             vs, kind = rng.randint(1, P["N0"]), "orig"
         elif r < 0.5:
             vs, kind = rng.randint(1, P["N0"]), "orig"
-        elif r < 0.53:
+        elif r < (0.9 if os.environ.get("FUZZ_ZERO") else 0.53):
             return "[" + ",".join(["0"] * d) + "]", "zero"
         else:
             vs, kind = 70_000_000 + rng.randint(0, 10_000_000), "fresh"
@@ -1150,7 +1163,8 @@ class Case:
                     continue
                 if role == "commit":
                     st = {"role": "recheck", "sql": "(recheck of the returned rows)", "c": "A", "j": 0}
-                    res = self.compare(spec, mode, out)
+                    if spec["form"] not in ("prep_generic", "prep_auto"):
+                        res = self.compare(spec, mode, out)
                     st = {"role": "commit", "sql": "COMMIT", "c": "A", "j": 0}
                 rows = self.q(self.A, st["sql"])
                 if role in ("explain", "oexplain"):
@@ -1168,6 +1182,11 @@ class Case:
                         raise RuntimeError("the oracle's plan uses the calipers index: " + json.dumps(plan)[:500])
                 elif role in ("index", "oracle"):
                     out[role][st["j"]] = [tuple(r) for r in rows]
+                    if role == "oracle" and spec["form"] in ("prep_generic", "prep_auto"):
+                        # (each execution of a prepared statement is judged at once: a later one may raise)
+                        j = st["j"]
+                        st = {"role": "recheck", "sql": "(recheck of the returned rows)", "c": "A", "j": j}
+                        res += self.compare(spec, mode, out, only=j)
                 elif role == "fetch":
                     out["index"].setdefault(0, []).extend(tuple(r) for r in rows)
                 elif role == "absolute":
@@ -1178,11 +1197,11 @@ class Case:
             self.safe_rollback()
             msg = f"{getattr(e, 'sqlstate', '')}: {str(e).strip()[:400]} (at {phase}: {st['sql'][:300] if st else ''})"
             if phase not in ("explain", "index", "fetch", "declare", "prepare", "absolute", "close"):
-                return [{"status": "both_error", "j": 0, "errors": [f"not the index side: {msg}"]}]
+                return res + [{"status": "both_error", "j": st["j"] if st else 0, "errors": [f"not the index side: {msg}"]}]
             oerr = self.oracle_alone(spec, mode)
             if oerr:
-                return [{"status": "both_error", "j": 0, "errors": [f"index run raised {msg}; the oracle raised too: {oerr[:300]}"]}]
-            return [{"status": "fail", "j": 0, "errors": [f"index run raised {msg}; the oracle did not"], "sqlstate": getattr(e, "sqlstate", None),
+                return res + [{"status": "both_error", "j": st["j"] if st else 0, "errors": [f"index run raised {msg}; the oracle raised too: {oerr[:300]}"]}]
+            return res + [{"status": "fail", "j": st["j"], "errors": [f"index run raised {msg}; the oracle did not"], "sqlstate": getattr(e, "sqlstate", None),
                      "observed": f"ERROR {msg}", "expected": "rows"}]
 
     def q(self, conn, sql):
@@ -1204,13 +1223,15 @@ class Case:
         except psycopg.Error as e:
             self.dml_error(sql, e, False)
 
-    def compare(self, spec, mode, out):
-        """Judges each comparison of a check, inside its transaction (so in its snapshot under
+    def compare(self, spec, mode, out, only=None):
+        """Judges each comparison of a check (or one: `only`), inside its transaction (so in its snapshot under
         REPEATABLE READ and SERIALIZABLE): the returned rows are looked up again by id."""
         res = []
         for x in ORACLE_SETS:
             self.q(self.A, x)
         for j, q, sub in spec_queries(spec):
+            if only is not None and j != only:
+                continue
             if out["skip"].get(j):
                 res.append({"status": "skip", "j": j})
                 continue
@@ -1234,7 +1255,7 @@ class Case:
                 idx = [(r[0], dm.get(r[0])) for r in idx]
                 ora = [(r[0], dm.get(r[0])) for r in ora]
             elif spec["form"] == "window":
-                extra = window_errors(idx, ora, spec["window"]["fn"], is_exact(mode))
+                extra = window_errors(idx, ora, spec["window"]["fn"], every_list(self.P, mode))
                 idx = [(i, d) for i, d, _ in idx]
                 ora = [(i, d) for i, d, _ in ora]
             ids = sorted({i for i, _ in idx})
@@ -1242,17 +1263,43 @@ class Case:
             # (a calipers bitmap scan under a sort: the answer is exact in every mode. Not for a statement
             # prepared in auto mode: its EXPLAIN is the plan cache's fifth call and its run the sixth,
             # where Postgres first weighs the generic plan, so the run can take another plan than the
-            # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule)
-            bitmap = bool(out["bitmap"].get(j)) and spec["form"] != "prep_auto"
-            errs, recall = judge(idx, ora, rc, sub, is_exact(mode) or bitmap)
+            # EXPLAIN showed: seed 6 judged two ordered approximate scans by the exact rule. The first two executions, calls
+            # 1 to 4, always get plans of their own)
+            # (a LATERAL's queries share one plan, its first)
+            bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and (spec["form"] != "prep_auto" or j < 2)
+            errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap, whole=bitmap)
             errs += extra
+            # (an ordered scan never gives a row with no vector: the index does not hold it. A later run in auto mode may read the table,
+            # and then gives no more of them than the oracle)
+            none = sorted(i for i, d in idx if d is None)
+            if not bitmap and none and not (spec["form"] == "prep_auto" and j >= 2 and len(none) <= sum(d is None for _, d in ora)):
+                errs.append(f"rows with no vector: {none[:10]}")
+            if not bitmap and self.P["metric"] == "cos" and not self.P.get("sets") and not any(float(x) for x in q.strip("[]").split(",")):
+                # (a zero query under cosine: no row has a distance to it, and the scan gives the rows the index holds; WITH TIES all of
+                # them, as all tie. A search of some lists may give fewer: K4, counted as any short answer)
+                conds = list(sub["where"]) + bound_cond(self.P, qlit(self.P, q), sub.get("bound")) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
+                inside = {i for i, in self.q(self.A, f"SELECT id FROM t{where_sql(conds)}")}
+                off = sub.get("offset") or 0
+                holds = max(0, len(inside) - off)
+                want = holds if sub.get("ties") else min(sub["n"], holds)
+                # (a later run of a statement prepared in auto mode may read the table, and then gives as many rows as the oracle)
+                table = spec["form"] == "prep_auto" and j >= 2 and len(idx) == len(ora) and len(none) <= sum(d is None for _, d in ora)
+                if not table:
+                    if len(idx) < want:
+                        errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")
+                    if len(idx) > want:
+                        errs.append(f"too many rows for a zero query: {len(idx)}, the index holds {want} of them")
+                    if not {i for i, _ in idx} <= inside:
+                        errs.append(f"rows the index does not hold: {sorted({i for i, _ in idx} - inside)[:10]}")
+                    if sub.get("order_id") and every_list(self.P, mode) and [i for i, _ in idx] != sorted(inside)[off:off + sub["n"]]:
+                        errs.append(f"ids {[i for i, _ in idx][:20]}, by distance then id they are {sorted(inside)[off:off + sub['n']][:20]}")
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
                 for jj, rows in out["absolute"].items():
                     want = [allrows[jj - 1]] if 0 < jj <= len(allrows) else []
-                    if rows != want:
+                    if [i for i, _ in rows] != [i for i, _ in want] or not all(feq(x[1], y[1]) for x, y in zip(rows, want)):
                         errs.append(f"FETCH ABSOLUTE {jj} gave {rows}, the forward fetches gave {want}")
-            res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": recall, "bitmap": bitmap,
+            res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": recall, "bitmap": bitmap, "approximate": not (every_list(self.P, mode) or bitmap),
                         "observed": fmt_rows(idx, 20), "expected": fmt_rows(ora, 20)})
         return res
 
@@ -1323,7 +1370,7 @@ class Run:
         self.seed = seed
         self.minutes = minutes
         self.preload = preload
-        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "skipped_plan": 0, "fail": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
+        self.stats = defaultdict(lambda: {"checks": 0, "comparisons": 0, "approximate": 0, "skipped_plan": 0, "fail": 0, "wrong": 0, "short": 0, "both_error": 0, "recall_sum": 0.0, "recall_n": 0})
         self.qkinds = defaultdict(int)
         self.skip_examples = defaultdict(list)
         self.known = defaultdict(int)
@@ -1338,7 +1385,8 @@ class Run:
         print("NOTE", *a, flush=True)
 
     def note_dml_error(self, case, sql, msg):
-        expected = any(x in msg for x in ("longer than", "lock timeout", "current transaction is aborted", "could not serialize"))
+        expected = any(x in msg for x in ("lock timeout", "current transaction is aborted", "could not serialize",
+                                                "an inner-product index admits rows up to"))
         self.dml_errors.append({"seed": case.P["seed"], "sql": sql[:400], "error": msg, "expected": expected})
         print(f"DML ERROR ({'expected' if expected else 'UNEXPECTED'}) seed {case.P['seed']}: {msg} :: {sql[:160]}", flush=True)
 
@@ -1359,11 +1407,12 @@ class Run:
                 if r.get("plan") and len(ex) < 4:
                     ex.append({"plan": r["plan"], "where": spec.get("where"), "seed": case.P["seed"], "partial": case.P["partial"]})
                 continue
-            st["comparisons"] += 1
             if r["status"] == "both_error":
                 st["both_error"] += 1
                 self.notes.append(f"both errored: seed {case.P['seed']} {key}: {r.get('errors')}")
                 continue
+            st["comparisons"] += 1
+            st["approximate"] += bool(r.get("approximate"))
             if r.get("recall") is not None:
                 st["recall_sum"] += r["recall"]
                 st["recall_n"] += 1
@@ -1375,6 +1424,8 @@ class Run:
                     self.known[kc] += 1
                     continue
                 st["fail"] += 1
+                # (counted for each comparison: only the first failure of a check is saved)
+                st["short" if (kc or "")[:3] in ("K1 ", "K4 ", "K5 ") else "wrong"] += 1
                 if kc:
                     st["known_fail"] = st.get("known_fail", 0) + 1
                     self.known[kc] += 1
@@ -1814,6 +1865,30 @@ def main():
                 run.save()
                 (Path(a.out) / f"server-{seed}.log").write_text(node.log())
             print(json.dumps({k: v for k, v in run.summary().items() if k in ("stats", "failures")}, indent=1, default=str))
+            total = lambda what: sum(st.get(what, 0) for st in run.stats.values())
+            # What ends a run with an error: a wrong answer, a crash, an alarm in the server's log, a change that the server refused
+            # and should not have, a check that only errors answered, a case the fuzzer broke off, and a run that compared nothing.
+            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (README), but only as the rare thing it
+            # is: one in 200 of all, and of each form of query one in 20, with three more for chance.
+            forms = defaultdict(lambda: [0, 0])
+            for key, st in run.stats.items():
+                forms[key.split("|")[0]][0] += st["short"]
+                forms[key.split("|")[0]][1] += st["comparisons"]
+            short, wrong = total("short"), total("wrong") + sum(1 for f in run.failures if f["kind"] in ("crash", "server log"))
+            often = {k: v for k, v in forms.items() if v[0] > 3 + v[1] * 0.05}
+            # (rows left out under a bound on the distance show as recall alone: 0.80 to 0.98 by form, over runs of 17,100 comparisons)
+            low = {}
+            for form in forms:
+                of = [st for key, st in run.stats.items() if key.split("|")[0] == form]
+                n = sum(st["recall_n"] for st in of)
+                if n >= 40 and sum(st["recall_sum"] for st in of) < 0.6 * n:
+                    low[form] = (round(sum(st["recall_sum"] for st in of) / n, 2), n)
+            broken = [c for c in run.cases if "error" in c]
+            refused = [e for e in run.dml_errors if not e["expected"]]
+            print(f"{len(run.cases)} cases, {total('comparisons')} comparisons ({total('approximate')} approximate, {short} short, too often in {often}, low recall in {low}), {wrong} failures, "
+                  f"{total('both_error')} checks answered by errors alone, changes refused: {[e['error'] for e in refused][:5]}, cases broken off: {[c['error'][:200] for c in broken]}")
+            if wrong or often or low or broken or refused or total("both_error") or total("comparisons") < 100 or short > 3 + total("approximate") * 0.005:
+                sys.exit(1)
         elif a.cmd == "minimize":
             minimize(a.file, a.minutes)
         elif a.cmd == "psql":

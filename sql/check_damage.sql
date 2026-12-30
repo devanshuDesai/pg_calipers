@@ -53,7 +53,7 @@ BEGIN
   RETURN bad;
 END $$;
 CREATE FUNCTION calipers_damage.check(ok bool, what text) RETURNS text LANGUAGE plpgsql AS $$
-BEGIN IF NOT ok THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
+BEGIN IF ok IS NOT TRUE THEN RAISE EXCEPTION 'failed: %', what; END IF; RETURN what; END $$;
 -- (128 dimensions and four_bit_levels: format 5 keeps the last block of coordinates at 4 bits, so
 -- the cache made again from the table is one of 4-bit levels; format 4 ignores the option and keeps
 -- int8)

@@ -58,15 +58,19 @@ extension_sql!(
 -- distance (as <=> gives) for vquery, a Euclidean one (as <-> gives) for vquery_l2. The measure
 -- is in the type, so the planner can only pair a query with an index that measures the same way.
 CREATE TYPE vquery AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
+-- (the planner's estimate of the rows ==> keeps: `vsel`)
+CREATE FUNCTION calipers_vquery_sel(internal, oid, internal, integer) RETURNS float8
+    STABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_sel_wrapper';
+-- (a call reads the row's vectors: 5 to 30 us, some 500 times a comparison of integers)
 CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector, @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
 CREATE FUNCTION calipers_vquery_matches(@extschema:vector@.vector[], @extschema@.vquery) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = contsel, JOIN = contjoinsel);
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery, FUNCTION = @extschema@.calipers_vquery_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
 CREATE FUNCTION vquery(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery;
-CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+CREATE FUNCTION calipers_vquery_lookup(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
     STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 -- (q is a record: a variable of the type @extschema@.vquery would be looked up by that name as the function is
 -- compiled, before the schema's check below: red team round 36, V1)
@@ -104,16 +108,19 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
+-- (what users call: it looks the names up once a statement, not once a row: `vquery::looked_up`)
+CREATE FUNCTION vquery(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery
+    STABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_of_wrapper';
 CREATE TYPE vquery_l2 AS (query text, names text[], vectors @extschema:vector@.vector[], radius float8);
 CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector, @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
 CREATE FUNCTION calipers_vquery_l2_matches(@extschema:vector@.vector[], @extschema@.vquery_l2) RETURNS bool
-    IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = contsel, JOIN = contjoinsel);
+    IMMUTABLE STRICT PARALLEL SAFE COST 500 LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_matches_wrapper';
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector, RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
+CREATE OPERATOR ==> (LEFTARG = @extschema:vector@.vector[], RIGHTARG = @extschema@.vquery_l2, FUNCTION = @extschema@.calipers_vquery_l2_matches, RESTRICT = @extschema@.calipers_vquery_sel, JOIN = contjoinsel);
 CREATE FUNCTION vquery_l2(query text, names text[], vectors @extschema:vector@.vector[], radius float8) RETURNS @extschema@.vquery_l2
     IMMUTABLE PARALLEL SAFE LANGUAGE sql RETURN ROW(query, names, vectors, radius)::@extschema@.vquery_l2;
-CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+CREATE FUNCTION calipers_vquery_l2_lookup(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
     STABLE LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 -- (q is a record: a variable of the type @extschema@.vquery_l2 would be looked up by that name as the function is
 -- compiled, before the schema's check below: red team round 36, V1)
@@ -151,6 +158,8 @@ BEGIN
     END IF;
     RETURN q;
 END $$;
+CREATE FUNCTION vquery_l2(query text, dictionary regclass, radius float8) RETURNS @extschema@.vquery_l2
+    STABLE STRICT LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_vquery_l2_of_wrapper';
 CREATE FUNCTION calipers_set_l2_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
     IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c AS 'MODULE_PATHNAME', 'calipers_set_l2_distance_wrapper';
 CREATE FUNCTION calipers_set_cosine_distance(@extschema:vector@.vector[], @extschema:vector@.vector) RETURNS float8
@@ -3372,6 +3381,7 @@ unsafe extern "C-unwind" fn amcostestimate(
         // has no declared size)
         let dims = PgTupleDesc::from_pg_unchecked((*rel).rd_att).get(0).map_or(-1, |a| a.atttypmod);
         let dims = if dims > 0 { dims as f64 } else { 768.0 };
+        let table = (*(*rel).rd_index).indrelid;
         pg_sys::index_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
         let maxsim = crate::maxsim::order_by((*path).indexorderbys, *(*info).opfamily);
         let price_out = move |startup: *mut pg_sys::Cost, total: *mut pg_sys::Cost| {
@@ -3389,10 +3399,28 @@ unsafe extern "C-unwind" fn amcostestimate(
         };
         // (a MaxSim scan reads each row's set from the table's own column: `maxsim::rescan`; red team round
         // 39, A6: an index on an expression took such a query, which then failed)
-        let cannot = maxsim.is_some() && *(*info).indexkeys == 0;
+        // (nor does a scan order by two distances, as `ORDER BY v <=> a, v <=> b` asks: such a query, which
+        // failed up to 0.6.0, takes a sort)
+        let cannot = maxsim.is_some() && *(*info).indexkeys == 0 || pg_sys::list_length((*path).indexorderbys) > 1;
+        let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
+        // Postgres takes an ordered path whose quals keep some of the rows for a bitmap scan's index path too
+        // (`get_index_paths`), at this path's price, without its order. With no ==> query among its keys that
+        // bitmap is every page of the table (`amgetbitmap`), and the executor then checks each row against the
+        // quals: priced as the few pages the kept rows are on, it won wherever a filter was thought to keep no
+        // more rows than the LIMIT. On 100,000 rows a tenant of 10 rows took 13 ms, against 0.35 ms for the
+        // ordered scan, and `id = ANY (ARRAY(SELECT ...))`, which the planner takes for 10 rows, 4 s with
+        // 10,000 ids, against 6 ms (once.py X95). `get_index_paths` reads the flag after this call, on this
+        // planning's own copy of `info`, and all paths it then looks at have this path's keys, so the flag is
+        // this path's answer; the next path of this index sets it again. (The planner looks at the arms of ORs
+        // last, and skips an index whose flag is off: with a ==> of the first column in an OR the flag stays
+        // on, and a narrow filter beside such an OR can still take the bitmap of every page.)
+        if !(*path).indexorderbys.is_null() {
+            let bitmap = asked && !cannot || or_asks(root, info);
+            // (on again only where Postgres had it on: a table of an access method with no bitmap scans has none)
+            (*info).amhasgetbitmap = bitmap && ((*info).amhasgetbitmap || table_has_bitmaps(table));
+        }
         if (*path).indexorderbys.is_null() || cannot {
             // Without an ORDER BY the index answers a ==> query on its first column, and nothing else.
-            let asked = pgrx::PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr().any(|c| (*c).indexcol == 0);
             if !asked || cannot {
                 // (A finite price: a bitmap scan's arithmetic does not survive an infinite one.)
                 (*startup, *total, *selectivity, *correlation, *pages) = (1e12, 1e12, 1.0, 0.0, 0.0);
@@ -3567,6 +3595,68 @@ unsafe extern "C-unwind" fn amcostestimate(
         }
         (*selectivity, *correlation, *pages) = (kept, 0.0, (*info).pages as f64);
         price_out(startup, total);
+    }
+}
+
+/// Whether Postgres can read `table` through a bitmap (as `get_relation_info` asks).
+unsafe fn table_has_bitmaps(table: pg_sys::Oid) -> bool {
+    // SAFETY: a table of the query being planned, which holds its lock.
+    unsafe {
+        let rel = pg_sys::table_open(table, pg_sys::NoLock as pg_sys::LOCKMODE);
+        let has = (*(*rel).rd_tableam).scan_bitmap_next_tuple.is_some();
+        pg_sys::table_close(rel, pg_sys::NoLock as pg_sys::LOCKMODE);
+        has
+    }
+}
+
+/// Whether an OR among a relation's quals (its join quals too) holds a search, `==>`, of the index's first
+/// column that Postgres can make an index qual of: an arm of an OR that a bitmap of this index can answer.
+unsafe fn or_asks(root: *mut pg_sys::PlannerInfo, info: *mut pg_sys::IndexOptInfo) -> bool {
+    struct Asked {
+        root: *mut pg_sys::PlannerInfo,
+        info: *mut pg_sys::IndexOptInfo,
+    }
+    #[pg_guard]
+    unsafe extern "C-unwind" fn find(node: *mut pg_sys::Node, asked: *mut std::ffi::c_void) -> bool {
+        // SAFETY: a node of an expression of the query being planned, or null; the caller's context.
+        unsafe {
+            if node.is_null() {
+                return false;
+            }
+            let Asked { root, info } = *asked.cast::<Asked>();
+            // (a search strategy: the distance operators of the family are its ordering ones)
+            let search = |op| pg_sys::get_op_opfamily_strategy(op, *(*info).opfamily) != 0;
+            // (`column`, the index's first, and `query`, which holds nothing of this table's rows and no volatile call)
+            let pair = |column: *mut pg_sys::Node, query: *mut pg_sys::Node| {
+                pg_sys::match_index_to_operand(column, 0, info) && !pg_sys::bms_is_member((*(*info).rel).relid as i32, pg_sys::pull_varnos(root, query)) && !pg_sys::contain_volatile_functions(query)
+            };
+            let sides = |args| {
+                let args = pgrx::PgList::<pg_sys::Node>::from_pg(args);
+                Some((args.get_ptr(0)?, args.get_ptr(1)?))
+            };
+            match (*node).type_ {
+                pg_sys::NodeTag::T_OpExpr => {
+                    let e = node.cast::<pg_sys::OpExpr>();
+                    // (or the other way round, by an operator that has ==> as its commutator)
+                    sides((*e).args).is_some_and(|(l, r)| search((*e).opno) && pair(l, r) || search(pg_sys::get_commutator((*e).opno)) && pair(r, l))
+                }
+                pg_sys::NodeTag::T_ScalarArrayOpExpr => {
+                    let e = node.cast::<pg_sys::ScalarArrayOpExpr>();
+                    (*e).useOr && sides((*e).args).is_some_and(|(l, r)| search((*e).opno) && pair(l, r))
+                }
+                // (the arms of ORs and the ANDs in them; Postgres makes no index qual of what is in a NOT or a CASE)
+                pg_sys::NodeTag::T_BoolExpr if (*node.cast::<pg_sys::BoolExpr>()).boolop != pg_sys::BoolExprType::NOT_EXPR => pg_sys::expression_tree_walker_impl(node, Some(find), asked),
+                pg_sys::NodeTag::T_List => pg_sys::expression_tree_walker_impl(node, Some(find), asked),
+                _ => false,
+            }
+        }
+    }
+    let mut asked = Asked { root, info };
+    // SAFETY: the planner's lists of the relation being planned.
+    unsafe {
+        [(*(*info).rel).baserestrictinfo, (*(*info).rel).joininfo].into_iter().any(|list| {
+            pgrx::PgList::<pg_sys::RestrictInfo>::from_pg(list).iter_ptr().any(|r| !(*r).orclause.is_null() && find((*r).clause.cast(), (&raw mut asked).cast()))
+        })
     }
 }
 
@@ -6286,6 +6376,7 @@ impl ScanState {
     /// The least ORDER BY value, in the operator's units, of a row whose lower bound is `lower`.
     fn value_least(&self, lower: f64) -> f64 {
         match self.order {
+            _ if self.nowhere() => f64::NAN,
             _ if self.flat => crate::maxsim::ZERO_TERM,
             _ if self.measured_sets => lower, // (in the operator's units already)
             Order::L2 => lower.sqrt().next_down().max(0.0),
@@ -6294,6 +6385,11 @@ impl ScanState {
             Order::Ip if self.mapped.is_some() => ((lower - self.ip_c) / 2.0 - self.ip_err).next_down(),
             Order::Ip => lower,
         }
+    }
+
+    /// Whether the query is a zero vector under cosine, and the index one of single vectors: no row has a distance to it.
+    fn nowhere(&self) -> bool {
+        self.flat && !self.is_set
     }
 
     /// The most, of a row whose upper bound is `upper`.
@@ -6793,7 +6889,7 @@ impl ScanState {
         let live = if self.share < 1.0 { ((k as f64 / self.share).ceil() as usize).clamp(k, k.saturating_mul(100)) } else { k };
         // (every row the search could keep: the cache's and the delta's)
         let rows = self.mapped.as_ref().map_or(0, |m| m.rows()) + self.live.as_ref().map_or(self.delta_rows, |l| l.rows);
-        let mut damaged = false;
+        let (mut damaged, mut widened) = (false, false);
         if self.inner {
             self.scratch = spare_scratch(); // (`mark_inner`)
         }
@@ -6890,7 +6986,12 @@ impl ScanState {
                     // SAFETY: the scan's table and snapshot, open while it is.
                     let short = unsafe { short_of_visible(self.heap, self.snapshot, &hits, need, live) };
                     if short > 0 {
-                        need = (need + short).min(rows);
+                        // (From the second time on at least twice as many. `need` counts vectors and `live` rows: of
+                        // an index of sets, a search for more rows than the table has got nearer to every vector by
+                        // the few hidden rows a time. On 2,000 sets that was thousands of searches, over a minute
+                        // for the first row of a MaxSim scan at calipers.probes 1, against 6 ms at 0: once.py X99.)
+                        need = (need + if widened { short.max(need) } else { short }).min(rows);
+                        widened = true;
                         continue;
                     }
                 }
@@ -7272,10 +7373,10 @@ unsafe extern "C-unwind" fn amrescan(scan: pg_sys::IndexScanDesc, keys: pg_sys::
             Order::Cosine => {
                 if ordered {
                     if st.query.iter().all(|&x| x == 0.0) {
-                        if !st.is_set {
-                            return; // cosine distance to a zero vector is undefined: NaN
-                        }
-                        // (from a set it is 1/2, as in `<<=>>`: round 39's fuzzer, where the index gave
+                        // (cosine distance to a zero vector is not a number: every row is as near as any other, and goes
+                        // out under NaN, as pgvector's own indexes give them. Up to 0.6.0 the scan gave no row: once.py
+                        // X100. The search is one for another query, whose order means nothing.
+                        // From a set it is 1/2, as in `<<=>>`: round 39's fuzzer, where the index gave
                         // no row and a sequential scan every row)
                         (st.flat, st.query[0]) = (true, 1.0);
                     }
@@ -7794,7 +7895,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
             // Cohere 1M, a LangChain filter that matched no row (the planner guesses that
             // `jsonb_path_match` keeps a third) read all 1,000,003 rows in 9.4 s, against 0.32 s for
             // a sequential scan.
-            if st.drain_at > 0 && st.given >= st.drain_at {
+            if st.drain_at > 0 && st.given >= st.drain_at && !st.nowhere() {
                 if st.drain_now() && st.drain(scan) {
                     return amgettuple(scan, _direction);
                 }
@@ -7924,7 +8025,7 @@ unsafe extern "C-unwind" fn amgettuple(scan: pg_sys::IndexScanDesc, _direction: 
                 st.given += 1;
                 st.given_ids.push(h.id);
                 (*scan).xs_heaptid = unpack(h.id);
-                *(*scan).xs_orderbyvals = st.last.into_datum().unwrap();
+                *(*scan).xs_orderbyvals = if st.nowhere() { f64::NAN } else { st.last }.into_datum().unwrap();
                 *(*scan).xs_orderbynulls = false;
                 // ponytail: with an ORDER BY, a ==> query is only checked on the heap, row by row as
                 // they come out by distance. Narrow the search to the rows that may match (as the
@@ -8621,8 +8722,8 @@ BEGIN
         RAISE EXCEPTION 'calipers_calibrate: % has no list counts to measure (built on too few rows, or on none: calipers.recall searches every list)', "index"
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
-    query := format('SELECT array_agg(ctid) FROM (SELECT ctid FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
-                    tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
+    query := format('SELECT array_agg(ctid) FILTER (WHERE d <> ''NaN'') FROM (SELECT ctid, (%s OPERATOR(%s) $1::%s)::float8 AS d FROM ONLY %s%s ORDER BY %s OPERATOR(%s) $1::%s LIMIT %s) s',
+                    col, op, typ, tbl, CASE WHEN pred IS NULL THEN '' ELSE ' WHERE ' || pred END, col, op, typ, k);
     -- (another index could be planned for the same ORDER BY: then this would measure that one. ONLY
     -- above: an index covers its own table's rows, not those of tables that inherit from it)
     FOR plan IN EXECUTE 'EXPLAIN ' || query USING (SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LIMIT 1) LOOP
@@ -8638,7 +8739,7 @@ BEGIN
     sum2 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     sum3 := array_fill(0::float8, ARRAY[cardinality(counts)]);
     hits := array_fill(0::float8, ARRAY[cardinality(counts)]);
-    -- (a NULL query is skipped: a distance to NULL orders nothing, so the rows it returns are any)
+    -- (a NULL query is skipped, and a zero one under cosine, by the filter above: a distance to it orders nothing, so the rows it returns are any)
     FOR q IN SELECT u.v FROM unnest(queries) AS u(v) WHERE u.v IS NOT NULL LOOP
         PERFORM set_config('calipers.probes', '0', true);
         EXECUTE query INTO truth USING q.v;
@@ -8846,7 +8947,7 @@ BEGIN
         EXECUTE query INTO truth, dists USING q.v;
         t_exact := t_exact + extract(epoch FROM clock_timestamp() - t0);
         m := m + 1;
-        CONTINUE WHEN truth IS NULL;
+        CONTINUE WHEN truth IS NULL OR dists[1] = 'NaN';  -- (no row, or a zero query under cosine: no row is nearer than another)
         PERFORM set_config('calipers.recall', target::text, true);
         t0 := clock_timestamp();
         EXECUTE query INTO got, got_d USING q.v;
@@ -9080,8 +9181,8 @@ BEGIN
                                 ORDER BY (%1$s) %2$s $1::%6$s LIMIT %5$s),
              s AS MATERIALIZED (SELECT dist FROM (SELECT (%1$s) %2$s $1::%6$s AS dist FROM ONLY %3$s%4$s) d
                                 WHERE dist <> 'NaN' ORDER BY dist + 0 LIMIT %5$s)
-        SELECT ARRAY(SELECT dist FROM i) AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
-               (SELECT count(DISTINCT row_id) FROM i) AS distinct_rows$q$,
+        SELECT ARRAY(SELECT dist FROM i WHERE dist <> 'NaN') AS by_index, ARRAY(SELECT dist FROM s ORDER BY dist) AS by_scan,
+               (SELECT count(DISTINCT row_id) FROM i WHERE dist <> 'NaN') AS distinct_rows$q$,
         CASE WHEN base IS NULL THEN expr ELSE format('(%s)::%s', expr, base) END, op, tbl, coalesce(' WHERE ' || pred, ''), k, typ);
     -- The queries: rows of the table, at random; from a large table, rows of a sample of its pages
     -- (64 pages or more, and pages enough for 4 times the rows wanted, as the index's count says).

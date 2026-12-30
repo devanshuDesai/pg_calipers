@@ -27,6 +27,7 @@ mod tableread;
 mod toast;
 mod verified;
 mod vquery;
+mod vsel;
 
 ::pgrx::pg_module_magic!(name, version);
 
