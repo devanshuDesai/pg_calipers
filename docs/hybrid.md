@@ -1,9 +1,20 @@
-# Keyword and vector search over one table
+# Search by words and by meaning over one table
 
-[pg_bitbm25](https://github.com/devanshuDesai/bitbm25) ranks rows by their words, with exact BM25. pg_calipers ranks them by their vectors. They are two extensions, and
-one table can have an index of each. Neither needs the other. Each has its own files and format, and you install, update and rebuild each by itself.
+This is the shared guide of two extensions:
+
+- [pg_bitbm25](https://github.com/devanshuDesai/bitbm25) ranks rows by their words, with exact BM25.
+- pg_calipers ranks rows by their vectors.
+
+One table can have an index of each. Neither needs the other. Each has its own files and format, and you install, update and rebuild each by itself. A row and both of
+its index entries commit together, so no second store has to be kept up to date.
 
 pg_bitbm25 has no release yet. Build it from its repository, for the same Postgres (17 or 18). Only a superuser can create either extension.
+
+| To find | Use |
+|---|---|
+| the best rows by words and meaning together | [`hybrid_search`](#a-ready-function-hybrid_search) |
+| the nearest rows that hold a word | [`id = ANY (...)`](#the-nearest-rows-among-those-with-a-word) |
+| rows with a word and a vector near a name | [`==>` twice](#rows-with-a-word-and-a-vector-near-a-name) |
 
 ## Set up
 
@@ -12,37 +23,85 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_calipers;
 CREATE EXTENSION IF NOT EXISTS pg_bitbm25;
 CREATE TABLE docs (id bigint PRIMARY KEY, tenant int NOT NULL, body text NOT NULL, embedding halfvec(768));
-CREATE INDEX docs_words ON docs USING bitbm25 (body, tenant);
+CREATE INDEX docs_words ON docs USING bitbm25 (body, tenant) WITH (positions = true);
 CREATE INDEX docs_embedding ON docs USING calipers (embedding halfvec_cosine_ops, tenant, id);
 ```
 
-A row and both of its index entries commit together. No second store has to be kept up to date.
+`positions = true` lets a search find `wi-fi` as the word it is, and text without spaces, such as Japanese. Without it such a search gives an error. For English text, also add
+`stemmer = 'en'`, so that `run` finds `running`.
 
-## Search by both
+## A ready function: `hybrid_search`
 
-The two scores have different scales, so this query fuses the ranks: a row gets `1 / (60 + rank)` from each list that it is in. `$1` is the text, in pg_bitbm25's query
-language (`cat OR dog`), and `$2` is the vector of the same text:
+Copy both functions into your database, and change the names of the table and its columns to yours:
 
-```sql search
-PREPARE hybrid(text, halfvec) AS
-WITH words AS (
-  SELECT id, row_number() OVER (ORDER BY score DESC, id) AS rank
-  FROM (SELECT id, bitbm25.score(ctid) AS score FROM docs WHERE body ==> $1 ORDER BY score DESC, id LIMIT 50) w
-), meaning AS (
-  SELECT id, row_number() OVER (ORDER BY distance, id) AS rank
-  FROM (SELECT id, embedding <=> $2 AS distance FROM docs ORDER BY embedding <=> $2 LIMIT 50) v
-)
-SELECT id, sum(1.0 / (60 + rank)) AS score
-FROM (SELECT * FROM words UNION ALL SELECT * FROM meaning) both_lists
-GROUP BY id ORDER BY score DESC, id LIMIT 10;
+```sql function
+CREATE FUNCTION any_word(words text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT '[' || string_agg(bitbm25.maybe_quote(word), ' ') || ']'
+  FROM regexp_split_to_table(words, '\s+') word WHERE word <> ''
+$$;
+
+CREATE FUNCTION hybrid_search(
+  for_tenant int, query_text text, query_embedding halfvec, match_count int DEFAULT 10,
+  text_weight float8 DEFAULT 1, vector_weight float8 DEFAULT 1, candidates int DEFAULT 50
+) RETURNS TABLE (id bigint, score float8, text_rank bigint, vector_rank bigint)
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
+  WITH by_text AS (
+    SELECT t.id, row_number() OVER (ORDER BY t.score DESC, t.id) AS rank
+    FROM (SELECT d.id, bitbm25.score(d.ctid) AS score FROM docs d
+          WHERE d.body ==> any_word(query_text) AND d.tenant = for_tenant
+          ORDER BY score DESC, d.id LIMIT greatest(candidates, match_count)) t
+  ), by_vector AS (
+    SELECT v.id, row_number() OVER (ORDER BY v.distance, v.id) AS rank
+    FROM (SELECT d.id, d.embedding <=> query_embedding AS distance FROM docs d
+          WHERE d.tenant = for_tenant
+          ORDER BY d.embedding <=> query_embedding LIMIT greatest(candidates, match_count)) v
+    WHERE v.distance < 'NaN'  -- (leaves out a row with no vector, or with a zero vector)
+  )
+  SELECT id, coalesce(text_weight / (60 + t.rank), 0) + coalesce(vector_weight / (60 + v.rank), 0) AS score, t.rank, v.rank
+  FROM by_text t FULL JOIN by_vector v USING (id)
+  ORDER BY score DESC, id LIMIT match_count
+$$;
 ```
 
-To search one tenant, add `AND tenant = $3` to the first inner query and `WHERE tenant = $3` to the second. Each index filters by itself.
+Give it the user's words as they typed them, and the vector of the same words from your model:
 
-`calipers.recall` sets the vector half as usual: 1, the default, is exact. The keyword half is always exact.
+```sql use
+PREPARE search(int, text, halfvec) AS
+SELECT d.id, d.body, h.score, h.text_rank, h.vector_rank
+FROM hybrid_search($1, $2, $3) h JOIN docs d USING (id) ORDER BY h.score DESC, d.id;
+```
 
-On 200,000 rows (768 dimensions, made-up text, one client, lists of 20), the keyword half took 0.26 ms, the vector half 1.07 ms at `calipers.recall` 0.99, and
-the fused query 1.54 ms (medians; other jobs shared the machine; `lab/vec/both.py` in [open-search-bench](https://github.com/devanshuDesai/open-search-bench)).
+**How it ranks.** BM25 scores and distances have different scales, so the function adds up ranks instead: a row gets `1 / (60 + rank)` from each of the two lists that it is in
+(reciprocal rank fusion). `text_rank` and `vector_rank` tell where a row came from. NULL means that it is not among the first `candidates` of that list.
+
+**What it does with odd input**
+
+- A row needs only one of the words. Rows with more of them, or with rarer ones, rank higher.
+- Brackets, quotes and words such as `AND` in the user's text are plain text. They cannot break the search or change its meaning.
+- With no words (NULL, empty, or only punctuation) the vector alone decides. With no vector (NULL, or all zeros) the words alone decide.
+- `for_tenant` has no default. A NULL tenant gives no rows, never the rows of all tenants.
+
+**To change it**
+
+- **No tenants:** take out `for_tenant int,`, `AND d.tenant = for_tenant` and `WHERE d.tenant = for_tenant`.
+- **More filters:** add the same condition to both inner queries, and its column to both indexes. Each index then filters by itself.
+- **One list matters more:** `text_weight => 2`, for example. A weight of 0 leaves a list without influence.
+- **Fewer loose matches:** in place of `any_word(query_text)`, write `('AT LEAST 33% OF ' || any_word(query_text))`. A row then needs a third of the words.
+- **Users who know the query language:** write `query_text` in place of `any_word(query_text)`. Then `cat AND NOT "house cat"` works, and wrong syntax gives an error.
+- **Other vector types:** `vector` in place of `halfvec` works the same way.
+
+**Exact or faster.** The text list is always exact. `calipers.recall` sets the vector list: 1, the default, is exact, and `SET calipers.recall = 0.98` is faster on a large table.
+
+**Speed.** Medians in ms on 100,000 rows (768 dimensions, 40 made-up words a row, 5 words a query, one client, prepared statements, 4 virtual processors):
+
+| Search | Postgres 18 | Postgres 17 |
+|---|---:|---:|
+| one tenant of 2,000 rows, exact | 3.4 | 3.4 |
+| all rows, exact | 7.5 | 7.3 |
+| all rows, `calipers.recall = 0.98` | 3.6 | 3.1 |
+
+Text of thousands of different words, such as a pasted page, takes longer: 5,000 words took 0.4 s. Set a limit in your application.
 
 ## The nearest rows among those with a word
 
@@ -53,7 +112,7 @@ SELECT id FROM docs WHERE id = ANY (ARRAY(SELECT id FROM docs WHERE body ==> $1)
 
 The keyword index finds the ids, and the vector index, which has `id` as a column, searches only those rows. At `calipers.recall` 1 the answer is exact.
 
-The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance. Medians in ms on the same
+The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance. Medians in ms on
 200,000 rows, one client, other jobs on the machine:
 
 | matching rows | `body ==> $1`, sorted | `id = ANY (...)` | of that, the keyword search |
@@ -86,4 +145,4 @@ lose the `NOT`, and the query then gives wrong rows. This is a fault of pg_bitbm
 - **Update.** One extension at a time: install its files, restart Postgres, then `ALTER EXTENSION ... UPDATE`.
 - **Rebuild.** `REINDEX INDEX CONCURRENTLY` on either index. Searches by the other go on.
 
-`tests/once.py` X92 runs the SQL on this page, then checks both indexes against the table after a kill of the server under writes and on a standby.
+`tests/once.py` X92 runs the SQL on this page, compares `hybrid_search` with a fusion made outside the database, gives it odd input, then checks both indexes against the table after a kill of the server under writes and on a standby.
