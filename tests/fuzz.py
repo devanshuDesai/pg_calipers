@@ -1269,16 +1269,21 @@ class Case:
             bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and (spec["form"] != "prep_auto" or j < 2)
             errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap, whole=bitmap)
             errs += extra
-            if not bitmap and self.P["metric"] == "cos" and not self.P.get("sets") and sub.get("bound") is None and not any(float(x) for x in q.strip("[]").split(",")):
+            # (an ordered scan never gives a row with no vector: the index does not hold it. A later run in auto mode may read the table,
+            # and then gives no more of them than the oracle)
+            none = sorted(i for i, d in idx if d is None)
+            if not bitmap and none and not (spec["form"] == "prep_auto" and j >= 2 and len(none) <= sum(d is None for _, d in ora)):
+                errs.append(f"rows with no vector: {none[:10]}")
+            if not bitmap and self.P["metric"] == "cos" and not self.P.get("sets") and not any(float(x) for x in q.strip("[]").split(",")):
                 # (a zero query under cosine: no row has a distance to it, and the scan gives the rows the index holds; WITH TIES all of
                 # them, as all tie. A search of some lists may give fewer: K4, counted as any short answer)
-                conds = list(sub["where"]) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
+                conds = list(sub["where"]) + bound_cond(self.P, qlit(self.P, q), sub.get("bound")) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
                 inside = {i for i, in self.q(self.A, f"SELECT id FROM t{where_sql(conds)}")}
                 off = sub.get("offset") or 0
                 holds = max(0, len(inside) - off)
                 want = holds if sub.get("ties") else min(sub["n"], holds)
                 # (a later run of a statement prepared in auto mode may read the table, and then gives as many rows as the oracle)
-                table = spec["form"] == "prep_auto" and j >= 2 and len(idx) == len(ora)
+                table = spec["form"] == "prep_auto" and j >= 2 and len(idx) == len(ora) and len(none) <= sum(d is None for _, d in ora)
                 if not table:
                     if len(idx) < want:
                         errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")

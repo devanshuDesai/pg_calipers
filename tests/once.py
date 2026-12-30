@@ -15635,7 +15635,7 @@ def t_x100_zero_query():
     """X100: a zero query under cosine. No row has a distance to it (NaN), and pgvector's indexes give LIMIT rows all the same; up to 0.6.0
     this one gave none. (a) The rows come, each once, with NaN, and pass the filters: exact, at calipers.probes 1, from unfolded rows,
     through a filter of the index and another, by a cursor, past an OFFSET, from a partition, on a node with no cache, and in full where
-    the LIMIT is larger than the table; a bound on the distance keeps none. (b) calipers_verify, calipers_measure_recall and
+    the LIMIT is larger than the table; ten filters on the distance keep what a read of the table keeps. (b) calipers_verify, calipers_measure_recall and
     calipers_calibrate leave a zero query out."""
     p = Node("pri", 28999).init(conf="autovacuum = off").start()
     extensions(p)
@@ -15674,6 +15674,15 @@ def t_x100_zero_query():
             ask("the whole table", 5200, f"SELECT id, v <=> {zero} AS d, tenant FROM docs {near} LIMIT 9000")
             ask("partitions", 10, f"SELECT id, v <=> {zero} AS d, tenant FROM parts {near} LIMIT 10")
             ask("a bound", 0, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE v <=> {zero} < 0.9 {near} LIMIT 10")
+            # (Postgres takes NaN as above every number, so some filters on the distance keep all rows: as many as a read of the table gives)
+            d, kept = f"(v <=> {zero})", []
+            for cond in (f"1 - {d} > 0.79", f"1 - {d} >= 0.79", f"0.79 < 1 - {d}", f"{d} > 0.2", f"{d} <= 'NaN'", f"- {d} > -0.2",
+                         f"{d} <= 0.2", f"{d} < 'NaN'", f"{d} - 1 < 0.2", f"1 - {d} < 0.79"):
+                want = c.execute(f"SELECT count(*) FROM (SELECT 1 FROM docs WHERE {cond} ORDER BY {d} + 0 LIMIT 10) s").fetchone()[0]
+                kept.append(want)
+                ask(cond.replace(zero, "zero"), want, f"SELECT id, v <=> {zero} AS d, tenant FROM docs WHERE {cond} {near} LIMIT 10")
+            if kept != [10] * 6 + [0] * 4:
+                bad.append(("the table's own counts", kept))
             t0 = time.time()
             c.execute("SET enable_seqscan = off")
             verify = c.execute("SELECT \"check\", ok, detail FROM calipers_verify('docs_v', 5200)").fetchall()
