@@ -110,8 +110,8 @@ SELECT id FROM items WHERE tenant = 7 ORDER BY embedding <=> '[...]' LIMIT 10;  
 SELECT tenant, id FROM items ORDER BY embedding <=> '[...]' LIMIT 10;            -- every shard (two tenants can have the same id)
 ```
 
-- Citus makes the index on each shard. For a search in this form it sent ORDER BY and LIMIT to the shards, each used its index, and the coordinator merged. As always, the planner
-  can choose another plan. To see the plan of every shard: `SET citus.explain_all_tasks = on`,
+- Citus makes the index on each shard. For a search in this form it sent ORDER BY and LIMIT to the shards, each large enough shard used its index, and the coordinator merged. The planner
+  can read a small or empty shard without the index. To see the plan of every shard: `SET citus.explain_all_tasks = on`,
   then EXPLAIN.
 - Searches are exact, as without Citus, unless you set `calipers.recall` below 1. In our tests the exact searches found the same rows as a search of all rows outside the database.
 - **Settings.** `SET calipers.recall` on the coordinator does not reach the workers. `ALTER ROLE app SET calipers.recall = 0.98` did (Citus can be set not to pass it on), for sessions that start after it: open your pooled
@@ -156,7 +156,8 @@ SELECT topic, id FROM docs WHERE topic = ANY ('{4,16,52}') ORDER BY embedding <=
 ```
 
 - **Which shard.** Citus places a topic by its hash, so two topics can share a shard. Choose the topic numbers with `get_shard_id_for_distribution_column('docs', n)`, one for each shard.
-- **Ids.** The primary key must hold `topic`, so Citus cannot check that an `id` is unique over all shards. Make ids that are unique (a sequence, a UUID), or use `(topic, id)` as the name of a row.
+- **Ids.** Each `id` must be unique over all topics, and must not be used again after a delete. The primary key must hold `topic`, so Citus cannot check this. Use a sequence or a UUID. With an id that is unique only in its topic, a row that
+  moves can meet another row with the same id, or replace it.
 - **A new vector can need a new topic,** and Citus does not let you update the column that splits a table. Delete and insert in one transaction, and stop if there was nothing to delete, because another client can have moved or deleted
   the row. This function does both:
 
@@ -171,9 +172,10 @@ SELECT topic, id FROM docs WHERE topic = ANY ('{4,16,52}') ORDER BY embedding <=
   END $f$;
   ```
 
-- **New centers need new topics for the old rows too.** Never change the centers alone: searches would then go to shards where the old rows are not. Make a second table with the new topics. The simple way is to stop the writes while you
-  fill it. Without a stop, record every insert, update and delete from before the copy begins, and apply them to the second table until it has caught up. Then compare the rows, check the recall, and change the searches and the writes over to
-  the new centers and the new table together.
+- **New centers need new topics for the old rows too.** Never change the centers alone: searches would then go to shards where the old rows are not. Make a second table with the new topics, and change the centers and the table together:
+  - With a pause: stop the writes, fill the second table, compare the rows, check the recall, change the searches and the writes over, and let the writes go on.
+  - With a short pause: record every insert, update and delete from before the copy begins, and keep applying them to the second table while you compare the rows and check the recall. Then stop the writes, wait for those that still run, apply
+    the last changes, change over, and let the writes go on.
 - **Check the recall** from time to time, against exact searches of all topics (`calipers.recall = 1` on the workers, no `WHERE topic`). It falls when new rows are unlike the sample.
 
 **What it saves.** 1 million rows of 768 dimensions (Cohere), 200 queries, the 10 nearest, pg_calipers 0.6.1 on Postgres 18, all in memory. This is a calculation from the time of each shard, not a test of a cluster. The shards were tables on one machine,
@@ -201,6 +203,7 @@ asked one after another. The "work" is the mean time of the asked shards, added 
 - The slowest shard sets the time of each search. More shards make a slow one more likely.
 - Each shard answers from its own snapshot. A search can see a write on one shard and miss a write of the same moment on another.
 - Writes to two shards in one transaction: Citus commits them together, by two-phase commit. Without Citus the machines commit apart, and a crash between them can leave one write without the other. To prevent that you need `PREPARE
-  TRANSACTION` and a coordinator that keeps its decision on disk and finishes the prepared transactions after a crash. If a short difference is acceptable, keep a durable list of the writes still to do, and repeat each until every shard has it.
+  TRANSACTION` and a coordinator that keeps its decision on disk and finishes the prepared transactions after a crash. If the shards may differ until a repair is done, keep a durable list of the writes, and repeat each until every shard has
+  confirmed it. A write can be done although its confirmation was lost, so each must be safe to do twice (an upsert, or a check of an operation's id in the same transaction).
 - Without Citus, to add a machine you move rows yourself. If you expect to grow, start with more shards than machines (16 databases on 4 machines, say). Then a new
   machine takes whole databases, by logical replication and a switch.
