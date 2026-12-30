@@ -5602,7 +5602,7 @@ def t_v14_index_of_an_earlier_format():
     format 5 and one of format 4, on a server that preloads the library, with calipers.preload on. After a restart on this build:
     a search by distance (with enable_indexscan off too: the planner reads the index to price it) and an insert give an ERROR that says to
     REINDEX, and no wrong rows; a count of the table and a read of one row answer. REINDEX makes the index again: 10 exact searches by the index match a sequential scan, and
-    an insert and a VACUUM work. Then the README's step, on the other table's index as 0.5.0 left it: DROP EXTENSION ... CASCADE and CREATE EXTENSION
+    an insert and a VACUUM work. Then the step of docs/operations.md, on the other table's index as 0.5.0 left it: DROP EXTENSION ... CASCADE and CREATE EXTENSION
     succeed, and a new index answers right. No crash. Skipped where ONCE_PREV is missing or for another Postgres major version."""
     major = lambda b: run([b / "pg_config", "--version"]).stdout.split()[1].split(".")[0]
     if not has_library(PREV) or major(PREV) != major(BIN):
@@ -10418,7 +10418,7 @@ def t_x54_partitions_one_statement():
 
 
 def t_x55_cache_dir_owner():
-    """X55: round 25's A4. calipers.cache_dir under a directory other logins can write (the README's /dev/shm): a user
+    """X55: round 25's A4. calipers.cache_dir under a directory other logins can write (/dev/shm in docs/internals.md): a user
     who makes this cluster's directory there first (its name is predictable) could delete the caches, put crafted
     ones in their place or plant links where the server writes. The server now uses that directory only if it is the
     server's user's, not writable by others, under a parent that is not writable by others or is sticky; else a
@@ -10672,7 +10672,7 @@ def t_x59_or_filter_plan():
     index and a sort (1.6 ms). Now the pass is priced, and the pages short of what Postgres gives the LIMIT. 50,000
     rows of 32 dimensions, owner and team (5,000 values each, 10 rows a value), B-trees on both, one calipers index
     (embedding, owner, team): (a) owner = 3 (the planner takes the B-tree for its 10 rows, as before); (b) owner = 3 OR
-    team = 9 (20 rows: a pass) plans a BitmapOr; (c) the README's UNION ALL form searches the calipers index in each
+    team = 9 (20 rows: a pass) plans a BitmapOr; (c) docs/internals.md's UNION ALL form searches the calipers index in each
     branch; (d) owner < 10 OR team < 10 (about 200 rows: 2,500 fetched, no pass) plans a BitmapOr; all four exact
     against a sequential scan."""
     p = Node("or59", 28979).init().start()
@@ -15292,7 +15292,7 @@ def t_x95_ordered_path_as_bitmap():
     price. The bitmap of a calipers scan with no ==> query is every page of the table, so a filter thought to keep no more rows than the
     LIMIT read the whole table (0.6.0: a tenant of 10 of 100,000 rows in 13 ms, against 0.35 ms). 30,000 rows with a vector and 3,000
     with none. (a) No plan of such a filter has a bitmap with no ==> among its index quals, and each gives a scan's distances in order,
-    over the rows with a vector (an index of an ordered scan holds no others: README): also with a ==> that this index cannot answer (on
+    over the rows with a vector (an index of an ordered scan holds no others: docs/internals.md): also with a ==> that this index cannot answer (on
     another column, under NOT, ALL of an array), a partial index, partitions, a join, a generic plan. (b) A ==> query keeps its bitmap:
     alone, under OR (beside an ORDER BY too), with a filter, with an order, with its operands the other way round. (c) An order by two
     distances, which failed, sorts. (d) A count by a filter column with enable_seqscan off counts the rows with no vector (X42)."""

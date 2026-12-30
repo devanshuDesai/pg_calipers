@@ -1,5 +1,5 @@
 # The tests on Postgres 17 and 18, with pg_bitbm25 beside pg_calipers for the tests of both: tests/once.py in six parts that run at the
-# same time, sql/check.sql, ten minutes of tests/fuzz.py, the SQL of docs/switch.md (tests/switch.py), and the Rust unit tests.
+# same time, sql/check.sql, ten minutes of tests/fuzz.py, the README and docs/ compared with the extension (tests/docs.py), the SQL of docs/switch.md (tests/switch.py), and the Rust unit tests.
 # tests/migrate.py runs with the two sources that are a part of it; the others need a server of their own (Qdrant, Weaviate, Chroma,
 # Milvus, OpenSearch, Elasticsearch) and do not run here.
 name: tests
@@ -175,6 +175,7 @@ jobs:
           path: data
           key: vectors-${{ hashFiles('tests/data.py') }}
           fail-on-cache-miss: true
+      - run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/srv/once ONCE_DATA="$PWD/data" venv/bin/python -B tests/docs.py
       - run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/srv/once ONCE_DATA="$PWD/data" venv/bin/python -B tests/switch.py
       - run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/srv/once ONCE_DATA="$PWD/data" MIGRATE_N=4000 venv/bin/python -B tests/migrate.py pinecone
       - run: sudo env ONCE_BIN=$BIN ONCE_ROOT=/srv/once ONCE_DATA="$PWD/data" MIGRATE_N=4000 venv/bin/python -B tests/migrate.py standin

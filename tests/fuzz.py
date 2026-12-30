@@ -18,7 +18,7 @@ sort) in the same snapshot, and the answers are compared.
   the calipers bitmap when enable_seqscan is off (round 23, once.py X42); otherwise their plan has no calipers scan
   and the check is skipped.
 
-Allowances (README): rows with a NULL vector and, under cosine, a zero vector (NaN distance) are not
+Allowances (docs/internals.md): rows with a NULL vector and, under cosine, a zero vector (NaN distance) are not
 indexed, so the index may return fewer rows than the oracle when the oracle's last rows are exactly
 those rows (NULL or NaN distance). Under an approximate mode with a bound on the distance
 (`d < t`), the scan ends at the bound, so it may return fewer rows than the oracle (rows within
@@ -589,7 +589,7 @@ def judge(idx, ora, recheck, spec, exact, whole=False):
     if whole and total and [r[0] for r in idx] != [r[0] for r in ora]:
         errs.append(f"ids {ids[:20]}, the oracle's {[r[0] for r in ora][:20]}")  # (ordered by id too, and every row there: one right answer)
     held = [r for r in ora if finite(r[1])]
-    # The index leaves out rows with a NULL vector and, under cosine, a zero vector (README). Under
+    # The index leaves out rows with a NULL vector and, under cosine, a zero vector (docs/internals.md). Under
     # a zero query every distance is NaN, so rows it holds come out with NaN too: those count
     # against the oracle's NULL/NaN rows, in its order (NaN before NULL; any NaN row equals another).
     nan_out = sum(1 for r in idx if not finite(r[1]))
@@ -692,12 +692,12 @@ def known_class(spec, mode, r):
     """Failure classes already found and reproduced by hand (counted, a few saved), or None."""
     errs = r.get("errors") or []
     if spec and spec.get("iso") == "ser" and errs and all("40001" in e and "could not serialize" in e for e in errs):
-        return "A3 (allowed) a serialization failure under SERIALIZABLE, which the application retries (README: a scan that sees the index given a new delta)"
+        return "A3 (allowed) a serialization failure under SERIALIZABLE, which the application retries (docs/internals.md: a scan that sees the index given a new delta)"
     if spec and spec.get("form") == "filter_dml" and errs and all("55P03" in e for e in errs):
         return ("A4 (allowed) a DELETE by the filter waited past lock_timeout for a row that connection B's open transaction "
                 "changed: the oracle's DELETE needs the same row lock")
     if errs and all("cosine distance needs vectors of length between" in e for e in errs):
-        return "A2 (allowed, README) cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
+        return "A2 (allowed, docs/internals.md) cosine query norm outside [1e-15, 1e15]: the index scan raises, the sequential scan answers"
     if (errs and all("index returned tuples in wrong order" in e for e in errs)
             and mode.get("name") == "probes" and mode.get("tail") == 1):
         return "K3 calipers.probes with calipers.tail = 1: index returned tuples in wrong order"
@@ -707,7 +707,7 @@ def known_class(spec, mode, r):
         m = re.match(r"row count (\d+), oracle (\d+)", e) or re.match(r"WITH TIES: (\d+) rows, fewer than min\(n, oracle's held rows\) = (\d+)", e)
         return bool(m) and int(m.group(1)) < int(m.group(2))
     if mode.get("depth") and not r.get("bitmap") and errs and all(short(e) for e in errs):
-        return "K5 (allowed, README) calipers.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
+        return "K5 (allowed, docs/internals.md) calipers.maxsim_depth stops a MaxSim scan's streams early: fewer rows than qualify"
     if r.get("approximate") and errs and all(short(e) for e in errs):
         if (spec["form"] == "cursor" and not spec["cursor"]["limit"]) or spec["form"] == "order_id":
             return "K1 no LIMIT reaches an approximate scan (cursor, Incremental Sort): fewer rows than qualify"
@@ -1419,7 +1419,7 @@ class Run:
             if r["status"] == "fail":
                 kc = known_class(spec, mode, r)
                 if kc and kc.startswith("A"):
-                    # an allowance the README states: counted, not a failure, not saved
+                    # an allowance docs/internals.md states: counted, not a failure, not saved
                     st["allowed"] = st.get("allowed", 0) + 1
                     self.known[kc] += 1
                     continue
@@ -1868,7 +1868,7 @@ def main():
             total = lambda what: sum(st.get(what, 0) for st in run.stats.values())
             # What ends a run with an error: a wrong answer, a crash, an alarm in the server's log, a change that the server refused
             # and should not have, a check that only errors answered, a case the fuzzer broke off, and a run that compared nothing.
-            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (README), but only as the rare thing it
+            # An approximate search that gives fewer rows than qualify (K1, K4, K5) is no fault (docs/internals.md), but only as the rare thing it
             # is: one in 200 of all, and of each form of query one in 20, with three more for chance.
             forms = defaultdict(lambda: [0, 0])
             for key, st in run.stats.items():
