@@ -14515,6 +14515,12 @@ def t_x92_hybrid():
             if sum(r[3] is not None for r in few) != 10 or any(r[3] and r[0] > 500 for r in few):
                 odd.append(("rows with no vector", few[:5]))
             # (the page's condition that leaves out rows with no vector, in both forms, by an index and by a table read)
+            one = block("among").replace("(text, halfvec)", "(text, halfvec, int)").replace("among", "among_one").replace("body ==> $1", "body ==> $1 AND tenant = $3").replace(" ORDER BY", " AND tenant = $3 ORDER BY")
+            c.execute(one)
+            got = [r[0] for r in c.execute(f"EXECUTE among_one('w2 OR w3', '{q.to_text()}', 7)").fetchall()]
+            own = [r[0] for r in c.execute(f"EXECUTE among_one('w2 OR w3', '{q.to_text()}', 3)").fetchall()]
+            if one.count("tenant = $3") != 2 or got or not own:
+                odd.append(("one tenant of the search among a word's rows", got, own))
             cond = "AND (embedding <=> $2) < 'NaN'"
             forms = [block("among").split(" AS\n", 1)[1].replace(" ORDER BY", f" {cond} ORDER BY"), f"SELECT id FROM docs WHERE body ==> $1 {cond} ORDER BY embedding <=> $2 LIMIT 10"]
             c.execute("UPDATE docs SET embedding = array_fill(0, ARRAY[768])::halfvec WHERE id > 1000; DELETE FROM docs WHERE id < 400")

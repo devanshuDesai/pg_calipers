@@ -120,7 +120,9 @@ SELECT id FROM docs WHERE id = ANY (ARRAY(SELECT id FROM docs WHERE body ==> $1)
 
 The keyword index finds the ids, and the vector index, which has `id` as a column, searches only those rows. At `calipers.recall` 1 the answer is exact.
 
-The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance.
+The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives rows at the same distances, but Postgres then sorts every matching row by distance.
+
+This example searches the rows of all tenants. For one tenant, add `AND tenant = $3` to the outer query and to the inner one.
 
 `$1` is a query in the query language of pg_bitbm25. For the words of a user, pass `any_word(words)`. When fewer than 10 rows with a vector match, a row with no vector or
 a zero vector comes last or not at all: that depends on the plan. To leave out such rows always, add `AND (embedding <=> $2) < 'NaN'` to either form.
