@@ -3584,14 +3584,24 @@ def t_w2_worker_faults():
             err = str(e).splitlines()[0][:120]
     stopped_in = time.time() - t0
     after, files1 = info(p, "e1_ix"), sorted(f.name for f in p.cache_dir().iterdir())
+    # (and a timeout that comes while the last of the file goes to a slow disk: up to 0.6.0 the fold then went on to its end)
+    late = ""
+    with p.connect() as c:
+        c.execute("SET calipers.inject_fault = 'cache_flush_slow'")
+        c.execute(f"SET statement_timeout = {int(took * 1000) + 700}")
+        try:
+            c.execute("SELECT calipers_fold('e1_ix'::regclass)")
+        except psycopg.Error as e:
+            late = str(e).splitlines()[0][:120]
+    slow = (info(p, "e1_ix")["fold"], sorted(f.name for f in p.cache_dir().iterdir()) == files0)
     bad, plans = exact(p, table="e1", plan="index", nq=20)
     p.sql("SELECT calipers_fold('e1_ix'::regclass)")
     bad2, _ = exact(p, table="e1", plan="index", nq=20)
     check("W2: a fold by hand under statement_timeout stops soon after it, moves nothing on and leaves no file; the next fold works",
-          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0
+          "statement timeout" in err and stopped_in < took / 4 + 0.2 and after["fold"] == before["fold"] and files1 == files0 and "statement timeout" in late and slow == (before["fold"], True)
           and bad == 0 and plans == {"index"} and info(p, "e1_ix")["fold"] == before["fold"] + 1 and bad2 == 0,
           f"an equal fold took {took:.2f} s; timeout at {took / 4:.2f} s, error {err!r} after {stopped_in:.2f} s; "
-          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; {bad} then {bad2} of 20 differ")
+          f"fold {before['fold']} -> {after['fold']} -> {info(p, 'e1_ix')['fold']}; files the same: {files1 == files0}; on a slow disk {late!r}, fold and files the same: {slow}; {bad} then {bad2} of 20 differ")
 
     # (b) autovacuum with writers crossing the line: none cancelled
     p.sql("ALTER TABLE items SET (autovacuum_enabled = true, autovacuum_vacuum_insert_threshold = 8000, autovacuum_vacuum_insert_scale_factor = 0, "

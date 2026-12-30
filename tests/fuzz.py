@@ -32,6 +32,7 @@ set's nearest member (`embedding <=> q`) or, with several query vectors, by the 
 distances (`embedding <<=>> qs`, MaxSim), over an index of sets; some with a fault that ends a MaxSim
 scan with one pass over the table, or that keeps it to its streams. One in five of the cases an index can have it in is built without the int16 copy of
 the basis (int16_basis), and three in ten of those without sets keep their vectors in TOAST (every one with FUZZ_TOAST=1).
+With FUZZ_ZERO=1 four queries in ten are zero vectors.
 All are drawn from a random generator of their own, so the other cases stay what their seeds
 made before.
 
@@ -585,6 +586,8 @@ def judge(idx, ora, recheck, spec, exact, whole=False):
         if okey(x) > okey(y):
             errs.append(f"not in ascending order: {x} before {y}")
             break
+    if whole and total and [r[0] for r in idx] != [r[0] for r in ora]:
+        errs.append(f"ids {ids[:20]}, the oracle's {[r[0] for r in ora][:20]}")  # (ordered by id too, and every row there: one right answer)
     held = [r for r in ora if finite(r[1])]
     # The index leaves out rows with a NULL vector and, under cosine, a zero vector (README). Under
     # a zero query every distance is NaN, so rows it holds come out with NaN too: those count
@@ -626,7 +629,8 @@ def judge(idx, ora, recheck, spec, exact, whole=False):
                         # set. Seed 2112152622: a zero query under cosine and WITH TIES, where the oracle
                         # put two zero vectors, which the index does not hold, among its first 63 rows)
                         nan_idx = {i for i, d in idx if not finite(d)}
-                        if not nan_idx <= {i for i, d in ora if not finite(d)}:
+                        # (under a zero query, `held` empty, all rows tie: with an OFFSET or a LIMIT any of them may come out)
+                        if held and not nan_idx <= {i for i, d in ora if not finite(d)}:
                             errs.append(f"NaN-distance ids the oracle has not: {sorted(nan_idx - {i for i, d in ora if not finite(d)})[:10]}")
                         a, b = a - nan_idx, b - {i for i, d in exp if not finite(d)}
                     if a != b:
@@ -1007,7 +1011,7 @@ class Case:
             vs, kind = rng.randint(1, P["N0"]), "orig"
         elif r < 0.5:
             vs, kind = rng.randint(1, P["N0"]), "orig"
-        elif r < 0.53:
+        elif r < (0.9 if os.environ.get("FUZZ_ZERO") else 0.53):
             return "[" + ",".join(["0"] * d) + "]", "zero"
         else:
             vs, kind = 70_000_000 + rng.randint(0, 10_000_000), "fresh"
@@ -1265,18 +1269,19 @@ class Case:
             bitmap = bool(out["bitmap"].get(0 if spec["form"] == "lateral" else j)) and (spec["form"] != "prep_auto" or j < 2)
             errs, recall = judge(idx, ora, rc, sub, every_list(self.P, mode) or bitmap, whole=bitmap)
             errs += extra
-            if ((every_list(self.P, mode) and not bitmap) and self.P["metric"] == "cos" and not self.P.get("sets") and sub.get("bound") is None and spec["form"] != "window"
-                    and not any(float(x) for x in q.strip("[]").split(","))):
-                # (a zero query under cosine: no row has a distance to it, and the scan gives every row the index holds)
+            if not bitmap and self.P["metric"] == "cos" and not self.P.get("sets") and sub.get("bound") is None and not any(float(x) for x in q.strip("[]").split(",")):
+                # (a zero query under cosine: no row has a distance to it, and the scan gives the rows the index holds; WITH TIES all of
+                # them, as all tie. A search of some lists may give fewer: K4, counted as any short answer)
                 conds = list(sub["where"]) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
-                holds = self.q(self.A, f"SELECT count(*) FROM t{where_sql(conds)}")[0][0]
-                if len(idx) < min(sub["n"], holds - (sub.get("offset") or 0)):
-                    errs.append(f"a zero query: {len(idx)} rows, of {holds} the index holds")
+                holds = self.q(self.A, f"SELECT count(*) FROM t{where_sql(conds)}")[0][0] - (sub.get("offset") or 0)
+                want = holds if every_list(self.P, mode) and sub.get("ties") else min(sub["n"], holds)
+                if len(idx) < want:
+                    errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
                 for jj, rows in out["absolute"].items():
                     want = [allrows[jj - 1]] if 0 < jj <= len(allrows) else []
-                    if rows != want:
+                    if [i for i, _ in rows] != [i for i, _ in want] or not all(feq(x[1], y[1]) for x, y in zip(rows, want)):
                         errs.append(f"FETCH ABSOLUTE {jj} gave {rows}, the forward fetches gave {want}")
             res.append({"status": "fail" if errs else "ok", "j": j, "errors": errs, "recall": recall, "bitmap": bitmap, "approximate": not (every_list(self.P, mode) or bitmap),
                         "observed": fmt_rows(idx, 20), "expected": fmt_rows(ora, 20)})

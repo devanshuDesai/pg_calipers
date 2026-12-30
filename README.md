@@ -2586,6 +2586,9 @@ the search wants about as many rows as the table has. It repeated the search up 
 
 A search by cosine with a zero query vector now gives rows, with NaN for their distance, as pgvector's indexes do. Before, it gave none.
 
+A fold (the step that takes new rows into the cache) that is cancelled, or passes `statement_timeout`, while the last of its file goes to the disk now stops there and leaves
+no file. Before, it went on to its end, made the new cache live, and then gave the error. The rows were right in both cases.
+
 ### To 0.6.0
 
 0.6.0 marks its index pages and cache files with new names, and there is no update script from an earlier version. The table's rows and pgvector's columns stay as they

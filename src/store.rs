@@ -2597,7 +2597,7 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
         let _ = quiet(|| {
             std::thread::Builder::new().name("calipers writeback".into()).spawn_scoped(s, || {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) && failed.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                    write_out(fd, len, &done, &failed);
+                    write_out(fd, len, &done, &failed, || ());
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             })
@@ -2606,7 +2606,13 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
         let _done = Done(&done);
         fill(&mut map[..len], watch);
     });
-    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false), &failed);
+    if crate::fault("cache_flush_slow") {
+        std::thread::sleep(std::time::Duration::from_millis(1500)); // (for tests: a slow disk)
+    }
+    // (what is left can be most of a large file, on a slow disk: a cancel is taken between its pieces, and once more
+    // before the caller gives the file its name. Up to 0.6.0 neither was so, and a fold whose timeout came in this
+    // part went on to its end, then raised the error: once.py W2, on a machine of GitHub's)
+    write_out(fd, len, &std::sync::atomic::AtomicBool::new(false), &failed, || pgrx::check_for_interrupts());
     match failed.load(std::sync::atomic::Ordering::Relaxed) {
         0 => {}
         e => return Err(io::Error::from_raw_os_error(e)),
@@ -2617,7 +2623,9 @@ fn write_mapped(to: &Path, len: usize, id: Option<&CacheId>, fill: impl FnOnce(&
     map.flush()?;
     map.check()?;
     drop(map);
-    file.sync_all()
+    file.sync_all()?;
+    pgrx::check_for_interrupts();
+    Ok(())
 }
 
 /// For tests (`calipers.inject_fault = 'cache_map_cut'`): whether a file being written through a map
@@ -2682,15 +2690,17 @@ pub(crate) fn on_threads<R: Send>(bytes: usize, step: impl FnOnce() -> R + Send)
 }
 
 /// Writes the dirty pages of the file's first `len` bytes to the disk 8 MB at a time, waiting for
-/// each piece, until done, `stop` is set or a write fails (its errno goes to `failed`). A file
+/// each piece, until done, `stop` is set or a write fails (its errno goes to `failed`); calls `tick`
+/// before each piece. A file
 /// system that cannot do it (`EINVAL`, `ENOSYS`, `ESPIPE`) leaves the writing to the final sync.
-fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool, failed: &std::sync::atomic::AtomicI32) {
+fn write_out(fd: std::os::fd::RawFd, len: usize, stop: &std::sync::atomic::AtomicBool, failed: &std::sync::atomic::AtomicI32, tick: impl Fn()) {
     use std::sync::atomic::Ordering::Relaxed;
     const PIECE: usize = 8 << 20;
     let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
     let mut at = 0;
     while at < len && !stop.load(Relaxed) && failed.load(Relaxed) == 0 {
         let n = PIECE.min(len - at);
+        tick();
         // SAFETY: an open file of ours; the call writes out its dirty pages in the range.
         if unsafe { libc::sync_file_range(fd, at as libc::off64_t, n as libc::off64_t, flags) } != 0 {
             match io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) {
