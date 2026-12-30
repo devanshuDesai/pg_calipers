@@ -14387,7 +14387,8 @@ def t_x92_hybrid():
     if not has_both(both):
         return skip("X92", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
     text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
-    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    text_of_page = text
+    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text_of_page, re.M | re.S))
     n_rows, draw = 20_000, np.random.default_rng(92)
     base = cohere(100_000)
     words = lambda rng: " ".join(f"w{int(x)}" for x in np.minimum(rng.zipf(1.3, 12), 5000))
@@ -14496,6 +14497,18 @@ def t_x92_hybrid():
             third = {r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> ('AT LEAST 33% OF ' || any_word(%s))".replace("33%", "33%%"), (" ".join(words6),)).fetchall()}
             if third != {r[0] for r in c.execute("SELECT id, string_to_array(body, ' ') FROM docs").fetchall() if len(set(words6) & set(r[1])) >= 2} or not third:
                 odd.append("AT LEAST 33%")
+            # (the page's steps for a table without tenants)
+            whole = block("function")[block("function").index("CREATE FUNCTION hybrid_search"):].replace("hybrid_search", "hybrid_whole")
+            for cut in ("for_tenant int, ", " AND d.tenant = for_tenant", "WHERE d.tenant = for_tenant"):
+                if whole.count(cut) != 1 or f"`{cut}`" not in text_of_page:
+                    odd.append(("the steps for no tenants", cut))
+                whole = whole.replace(cut, "")
+            c.execute(whole)
+            rows = c.execute("SELECT id, text_rank, vector_rank FROM hybrid_whole('w2 w3', %s, 100)", (q,)).fetchall()
+            first = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 100", (q,)).fetchall()]
+            texts = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> 'w2 OR w3' ORDER BY s DESC, id LIMIT 100").fetchall()]
+            if len(rows) != 100 or any(r[1] and texts[r[1] - 1] != r[0] or r[2] and first[r[2] - 1] != r[0] for r in rows):
+                odd.append(("no tenants", rows[:3]))
             c.execute("BEGIN")
             c.execute("DELETE FROM docs WHERE tenant <> 3 OR id > 2000; UPDATE docs SET embedding = NULL WHERE id > 500")
             few = c.execute("SELECT * FROM hybrid_search(3, 'w2', %s, 100)", (q,)).fetchall()
