@@ -1274,16 +1274,20 @@ class Case:
                 # them, as all tie. A search of some lists may give fewer: K4, counted as any short answer)
                 conds = list(sub["where"]) + [f"({dsql(self.P, qlit(self.P, '[' + ','.join(['1'] * self.P['d']) + ']'))}) <> 'NaN'"]
                 inside = {i for i, in self.q(self.A, f"SELECT id FROM t{where_sql(conds)}")}
-                holds = max(0, len(inside) - (sub.get("offset") or 0))
+                off = sub.get("offset") or 0
+                holds = max(0, len(inside) - off)
                 want = holds if sub.get("ties") else min(sub["n"], holds)
-                if len(idx) < want:
-                    errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")
-                # (more, or others, only where the run may have had another plan than the EXPLAIN)
-                elif spec["form"] != "prep_auto" or j < 2:
+                # (a later run of a statement prepared in auto mode may read the table, and then gives as many rows as the oracle)
+                table = spec["form"] == "prep_auto" and j >= 2 and len(idx) == len(ora)
+                if not table:
+                    if len(idx) < want:
+                        errs.append(f"row count {len(idx)}, oracle {want} (the rows the index holds, for a zero query)")
                     if len(idx) > want:
                         errs.append(f"too many rows for a zero query: {len(idx)}, the index holds {want} of them")
-                    if ids and not set(ids) <= inside:
-                        errs.append(f"rows the index does not hold: {sorted(set(ids) - inside)[:10]}")
+                    if not {i for i, _ in idx} <= inside:
+                        errs.append(f"rows the index does not hold: {sorted({i for i, _ in idx} - inside)[:10]}")
+                    if sub.get("order_id") and every_list(self.P, mode) and [i for i, _ in idx] != sorted(inside)[off:off + sub["n"]]:
+                        errs.append(f"ids {[i for i, _ in idx][:20]}, by distance then id they are {sorted(inside)[off:off + sub['n']][:20]}")
             if spec["form"] == "cursor" and out["absolute"]:
                 allrows = out["index"].get(0, [])
                 for jj, rows in out["absolute"].items():
