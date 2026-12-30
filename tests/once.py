@@ -9,6 +9,7 @@ Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
        .venv/bin/python -I tests/once.py --part 2/6   the second of six parts of all of them, which do not depend on each other
 (.github/workflows/tests.yml shows what a machine needs for them: ONCE_BIN, ONCE_BOTH, ONCE_DATA and a user vecbench.)
 """
+import itertools
 import json, mmap, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
 
@@ -14376,15 +14377,18 @@ def has_both(b):
 
 def t_x92_hybrid():
     """X92: docs/hybrid.md, run as written, with pg_bitbm25 beside pg_calipers (ONCE_BOTH names the bin directory of a Postgres that has
-    both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) The fused search gives what this test
-    fuses itself from a scan of the table and the keyword list, and the search among the rows with a word gives a scan's; (b) while two
+    both; skipped without one). 20,000 rows of Cohere vectors, each with 12 made-up words. (a) `hybrid_search` gives what this test
+    fuses itself from a scan of the tenant's rows and the keyword list, with weights and other sizes too, and the search among the rows with
+    a word gives a scan's; (a2) odd text and vectors, a prepared generic plan, a small table with rows that have no vector, and the page's
+    `AT LEAST` form; (b) while two
     sessions insert, delete and change both columns, the server is killed; after its recovery no acknowledged row is lost, each index
     agrees with the table, and (c) so does a standby made after it, which then follows more writes and a REINDEX CONCURRENTLY of both."""
     both = Path(os.environ.get("ONCE_BOTH", "/root/vecbench/pg-both/bin"))
     if not has_both(both):
         return skip("X92", "no Postgres with pg_bitbm25 and pg_calipers (ONCE_BOTH)")
     text = (Path(__file__).resolve().parent.parent / "docs/hybrid.md").read_text()
-    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text, re.M | re.S))
+    text_of_page = text
+    block = lambda kind: "\n".join(re.findall(rf"^```sql {kind}\n(.*?)^```$", text_of_page, re.M | re.S))
     n_rows, draw = 20_000, np.random.default_rng(92)
     base = cohere(100_000)
     words = lambda rng: " ".join(f"w{int(x)}" for x in np.minimum(rng.zipf(1.3, 12), 5000))
@@ -14422,24 +14426,33 @@ def t_x92_hybrid():
                     cp.write_row(row(i, draw))
             c.execute("REINDEX TABLE docs")
             c.execute("VACUUM ANALYZE docs")
-            c.execute(block("search"))
+            c.execute(block("function"))
+            c.execute(block("use"))
             c.execute(block("among"))
             wrong, wrong_among, plans = 0, 0, set()
             for i in range(20):
-                q, w = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), f"w{i + 2} OR w{3 * i + 7}"
+                q, ten = HalfVector(np.asarray(base[-1 - i], dtype=np.float32)), i % 50
                 lit = "'" + q.to_text() + "'"
-                got = c.execute(f"EXECUTE hybrid('{w}', {lit})").fetchall()
-                kw = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> %s ORDER BY s DESC, id LIMIT 50", (w,)).fetchall()]
-                c.execute("SET enable_indexscan = off")
-                vec = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 50", (q,)).fetchall()]
-                c.execute("RESET enable_indexscan")
+                size, tw, vw = [(10, 1, 1), (10, 2, 1), (25, 1, 0.5), (80, 1, 1)][i % 4]
+                got = c.execute("SELECT * FROM hybrid_search(%s, %s, %s, %s, %s, %s)", (ten, f"w{i + 2}  (w{3 * i + 7}", q, size, tw, vw)).fetchall()
+                kw = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> %s AND tenant = %s ORDER BY s DESC, id LIMIT %s",
+                                              (f"w{i + 2} OR w{3 * i + 7}", ten, max(50, size))).fetchall()]
+                c.execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+                vec = [r[0] for r in c.execute("SELECT id FROM docs WHERE tenant = %s ORDER BY embedding <=> %s, id LIMIT %s", (ten, q, max(50, size))).fetchall()]
+                holds = {r[0] for r in c.execute(r"SELECT id FROM docs WHERE tenant = %s AND body ~ %s", (ten, rf"\mw({i + 2}|{3 * i + 7})\M")).fetchall()}
+                c.execute("RESET enable_indexscan; RESET enable_bitmapscan")
                 score = {}
-                for l in (kw, vec):
+                for l, much in ((kw, tw), (vec, vw)):
                     for k, x in enumerate(l):
-                        score[x] = score.get(x, 0) + 1 / (61 + k)
-                want = sorted(score.items(), key=lambda t: (-round(t[1], 12), t[0]))[:10]
-                wrong += [r[0] for r in got] != [x for x, _ in want] or any(abs(float(r[1]) - v) > 1e-9 for r, (_, v) in zip(got, want))
-                plan = str(c.execute(f"EXPLAIN EXECUTE hybrid('{w}', {lit})").fetchall())
+                        score[x] = score.get(x, 0) + much / (61 + k)
+                at = lambda l, x: l.index(x) + 1 if x in l else None
+                want = sorted(score.items(), key=lambda t: (-round(t[1], 12), t[0]))[:size]
+                wrong += ([(r[0], r[2], r[3]) for r in got] != [(x, at(kw, x), at(vec, x)) for x, _ in want] or any(abs(r[1] - v) > 1e-9 for r, (_, v) in zip(got, want))
+                          or len(kw) != min(max(50, size), len(holds)) or not set(kw) <= holds)
+                rows = c.execute(f"EXECUTE search({ten}, 'w{i + 2} w{3 * i + 7}', {lit})").fetchall()
+                ten_first = c.execute("SELECT id, score FROM hybrid_search(%s, %s, %s)", (ten, f"w{i + 2} w{3 * i + 7}", q)).fetchall()
+                wrong += [(r[0], r[2]) for r in rows] != ten_first
+                plan = str(c.execute(f"EXPLAIN EXECUTE search({ten}, 'w{i + 2} w{3 * i + 7}', {lit})").fetchall())
                 plans.add(("docs_embedding" in plan, "docs_words" in plan or "bitbm25" in plan.lower()))
                 w = f"w{i + 2}"
                 near = [r[0] for r in c.execute(f"EXECUTE among('{w}', {lit})").fetchall()]
@@ -14448,7 +14461,80 @@ def t_x92_hybrid():
                 want = [r[0] for r in c.execute("SELECT id FROM docs WHERE body ~ %s ORDER BY embedding <=> %s, id LIMIT 10", (rf"\m{w}\M", q)).fetchall()]
                 far = lambda ids: sorted(r[0] for r in c.execute("SELECT embedding <=> %s FROM docs WHERE id = ANY(%s)", (q, ids)).fetchall())
                 wrong_among += far(near) != far(want) or len(near) != len(want)
+            odd, zero = [], HalfVector([0.0] * 768)
+            ask = "SELECT * FROM hybrid_search(%s, %s, %s)"
+            alone = [r[0] for r in c.execute(ask, (3, None, q)).fetchall()]
+            some = c.execute(ask, (3, "w2 w3", q)).fetchall()
+            for name, text, vec, want in (("NULL text", None, q, alone), ("no text", "", q, alone), ("spaces", " \n\t ", q, alone), ("punctuation", "?! ... --", q, alone), ("a comma", ",", q, alone), ("commas", "w2,w3", q, None),
+                                          ("syntax", 'w2 "(] w3 ^~ \\', q, None), ("a keyword", "w2 AND NOT w3", q, None), ("a quote", "w2' w3; --", q, None),
+                                          ("a hyphen", "w2 wi-fi w3", q, None), ("other letters", "w2 東京はどこ? w3", q, None), ("a long text", " ".join(f"w{k}" for k in range(500)), q, []),
+                                          ("NULL vector", "w2", None, []), ("zero vector", "w2", zero, []), ("nothing", None, None, [])):
+                try:
+                    rows = c.execute(ask, (3, text, vec)).fetchall()
+                except psycopg.Error as e:
+                    odd.append((name, str(e).split("\n")[0]))
+                    continue
+                if want is alone and [r[0] for r in rows] != alone or want is None and rows != some or len(rows) != (0 if name == "nothing" else 10) or name.endswith("vector") and any(r[3] for r in rows):
+                    odd.append((name, rows[:3]))
+            if len(alone) != 10 or c.execute(ask, (None, "w2", q)).fetchall() or c.execute(ask, (777, "w2", q)).fetchall():
+                odd.append("a tenant that is NULL or has no rows")
+            c.execute("SET plan_cache_mode = force_generic_plan")
+            c.execute("PREPARE again(int, text, halfvec) AS SELECT * FROM hybrid_search($1, $2, $3)")
+            if c.execute(f"EXECUTE again(3, 'w2 w3', '{q.to_text()}')").fetchall() != some:
+                odd.append("a generic plan")
+            c.execute("RESET plan_cache_mode")
+            c.execute("SELECT set_config('plan_cache_mode', 'force_custom_plan', false)")
+            for k, text in enumerate([x + y for x in "w2 ,[]()\"\\_^~*?-+/&|=:;.<>'{}%$#@!" for y in [""] + list("w2 ,[]()\"\\_^~*?-+/&|=:;.<>'{}%$#@!")]
+                                     + ["w2 " + " ".join(z) + " w3" for z in itertools.permutations(["AND", "NOT", "NEAR/3", "AT LEAST 2 OF", "IN FIRST 3 WORDS", ",", "TO"], 2)]):
+                try:
+                    hits = c.execute("SELECT count(*), bool_or(body ~ '\\mw2\\M') FROM (SELECT body FROM docs WHERE body ==> any_word(%s) ORDER BY id LIMIT 2000) s", (text,)).fetchone()
+                    if text.startswith("w2 ") and len(text) > 3 and not hits[1]:
+                        odd.append((text, hits))
+                except psycopg.Error as e:
+                    odd.append((text, str(e).split("\n")[0]))
+            c.execute("RESET plan_cache_mode")
+            words6 = [f"w{k}" for k in range(20, 26)]
+            third = {r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> ('AT LEAST 33% OF ' || any_word(%s))".replace("33%", "33%%"), (" ".join(words6),)).fetchall()}
+            if third != {r[0] for r in c.execute("SELECT id, string_to_array(body, ' ') FROM docs").fetchall() if len(set(words6) & set(r[1])) >= 2} or not third:
+                odd.append("AT LEAST 33%")
+            # (the page's steps for a table without tenants)
+            whole = block("function")[block("function").index("CREATE FUNCTION hybrid_search"):].replace("hybrid_search", "hybrid_whole")
+            for cut in ("for_tenant int, ", " AND d.tenant = for_tenant", "WHERE d.tenant = for_tenant"):
+                if whole.count(cut) != 1 or f"`{cut}`" not in text_of_page:
+                    odd.append(("the steps for no tenants", cut))
+                whole = whole.replace(cut, "")
+            c.execute(whole)
+            rows = c.execute("SELECT id, text_rank, vector_rank FROM hybrid_whole('w2 w3', %s, 100)", (q,)).fetchall()
+            first = [r[0] for r in c.execute("SELECT id FROM docs ORDER BY embedding <=> %s, id LIMIT 100", (q,)).fetchall()]
+            texts = [r[0] for r in c.execute("SELECT id, bitbm25.score(ctid) AS s FROM docs WHERE body ==> 'w2 OR w3' ORDER BY s DESC, id LIMIT 100").fetchall()]
+            if len(rows) != 100 or any(r[1] and texts[r[1] - 1] != r[0] or r[2] and first[r[2] - 1] != r[0] for r in rows):
+                odd.append(("no tenants", rows[:3]))
+            c.execute("BEGIN")
+            c.execute("DELETE FROM docs WHERE tenant <> 3 OR id > 2000; UPDATE docs SET embedding = NULL WHERE id > 500")
+            few = c.execute("SELECT * FROM hybrid_search(3, 'w2', %s, 100)", (q,)).fetchall()
+            if sum(r[3] is not None for r in few) != 10 or any(r[3] and r[0] > 500 for r in few):
+                odd.append(("rows with no vector", few[:5]))
+            # (the page's condition that leaves out rows with no vector, in both forms, by an index and by a table read)
+            one = block("among").replace("(text, halfvec)", "(text, halfvec, int)").replace("among", "among_one").replace("body ==> $1", "body ==> $1 AND tenant = $3").replace(" ORDER BY", " AND tenant = $3 ORDER BY")
+            c.execute(one)
+            got = [r[0] for r in c.execute(f"EXECUTE among_one('w2 OR w3', '{q.to_text()}', 7)").fetchall()]
+            own = [r[0] for r in c.execute(f"EXECUTE among_one('w2 OR w3', '{q.to_text()}', 3)").fetchall()]
+            if one.count("tenant = $3") != 2 or got or not own:
+                odd.append(("one tenant of the search among a word's rows", got, own))
+            cond = "AND (embedding <=> $2) < 'NaN'"
+            forms = [block("among").split(" AS\n", 1)[1].replace(" ORDER BY", f" {cond} ORDER BY"), f"SELECT id FROM docs WHERE body ==> $1 {cond} ORDER BY embedding <=> $2 LIMIT 10"]
+            c.execute("UPDATE docs SET embedding = array_fill(0, ARRAY[768])::halfvec WHERE id > 1000; DELETE FROM docs WHERE id < 400")
+            left = [r[0] for r in c.execute("SELECT id FROM docs WHERE id <= 500 AND body ~ '\\m(w2|w3)\\M' ORDER BY embedding <=> %s, id", (q,)).fetchall()]
+            for k, form in enumerate(forms):
+                for off in ("off", "on"):
+                    c.execute(f"SET LOCAL enable_indexscan = {off}; SET LOCAL enable_seqscan = {'on' if off == 'off' else 'off'}")
+                    c.execute(f"PREPARE leave{k}{off}(text, halfvec) AS {form.strip().rstrip(';')}")
+                    got = [r[0] for r in c.execute(f"EXECUTE leave{k}{off}('w2 OR w3', '{q.to_text()}')").fetchall()]
+                    if got != left[:10] or cond not in text_of_page:
+                        odd.append(("rows with no vector left out", k, off, got, left))
+            c.execute("ROLLBACK")
         bad = agree(p, 1)
+        check("X92 (a2): hybrid_search takes any text: no words leave the vector's list, no vector the words', syntax counts as plain text, and no tenant gives no rows", not odd, f"{odd[:4]}")
         check("X92 (a): docs/hybrid.md: the fused search is the fusion of the two exact lists, the search among a word's rows is a scan's, both by both indexes, and each index agrees with the table",
               wrong == 0 and wrong_among == 0 and plans == {(True, True)} and bad == 0, f"{wrong} of 20 fused searches differ, {wrong_among} of 20 among a word's rows; plans by (vector, keyword) index: {plans}; {bad} of 60 searches differ from the table")
         done, stop, errors = [dict(), dict()], threading.Event(), []

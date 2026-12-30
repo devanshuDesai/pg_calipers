@@ -62,7 +62,7 @@ stores as SQL. If your Postgres is a managed one that cannot have this extension
 [search server](docs/switch.md#from-a-managed-postgres-keep-it-and-add-a-search-server) that follows it.
 
 **With keyword ranking:** [`docs/hybrid.md`](docs/hybrid.md) puts a pg_bitbm25 index (exact BM25) beside a calipers index on one
-table, and fuses the two. **Past one machine:** [`docs/shards.md`](docs/shards.md) splits a table over several.
+table, with a ready `hybrid_search` function that ranks by both. **Past one machine:** [`docs/shards.md`](docs/shards.md) splits a table over several.
 
 ## Install
 
