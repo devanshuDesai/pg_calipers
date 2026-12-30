@@ -149,8 +149,9 @@ REINDEX replayed, and 4 to 5 seconds had a p99 over 50 ms; with a 1 s `statement
 12 of about 5,300 queries timed out in each of two runs (none with 30 s). With `codes_in_pages`, the cache was ready 0.2 s
 after the REINDEX replayed, and one second had a p99 of 0.48 s. The window grows with the rows:
 at 500,000 rows the three settings gave 50, 9 and 2 seconds with a p99 over 50 ms (31, 5 and 1
-at 300,000), so at 10M the default could give minutes. For standbys that serve many
-queries, set `calipers.rebuild_wait`, or use `codes_in_pages`, or set `calipers.reindex_growth = 0`
+at 300,000), so at 10M the default could give minutes. (Those runs had `calipers.rebuild_wait` at 0, the default of that
+time. At today's default, -1, one scan at a time reads the table and the others wait: with 500,000 rows and 100 queries a second after a failover, the cache was ready in 8.3 s, against 104.4 s at 0
+(JOURNAL P119). So `calipers.rebuild_wait` needs no change there.) For standbys that must answer at once, use `codes_in_pages`, or set `calipers.reindex_growth = 0`
 (see [Rebuilds when an index outgrows its lists](#rebuilds-when-an-index-outgrows-its-lists)) and REINDEX at a quiet hour. The option is taken at CREATE
 INDEX and REINDEX; both formats answer exactly.
 

@@ -10,15 +10,16 @@ table and the pages. So a lost or damaged cache file costs time, not data.
 1. **Choose the recall.** Set `calipers.recall` for the application's role, and [check it on your own queries](#check-the-recall). Until you do, each search is exact, and slower.
 2. **Leave memory for the cache files.** They are in the operating system's page cache, not in `shared_buffers`. Plan about 800 bytes a row at 768 dimensions. The query below gives the size.
 3. **Leave disk for three times the cache files.** After a fold the old file stays for an hour, and the next one is written beside it. An automatic rebuild also writes a temporary file of all vectors.
-4. **Build the index after the first load.** An index created on an empty table works, but is built again as the table grows.
+4. **Build the index after the first load.** An index created on an empty table works, but is built again as the table grows. On a table in use, write `CREATE INDEX CONCURRENTLY`: an ordinary `CREATE INDEX` stops writes until it ends.
 5. **On each server of a group with standbys**, preload the extension and restart:
 
 ```ini
 shared_preload_libraries = 'pg_calipers'  # add it to the names that are there
 calipers.preload = on
-max_worker_processes = 18                 # Postgres's default is 8. The extension can use up to 10 more at once
-calipers.rebuild_wait = '30s'             # for a standby with many queries: see below
+max_worker_processes = 18                 # Postgres's default is 8: add 10 to what you have
 ```
+
+   **Restart the standbys first, then the primary.** A standby must have at least the `max_worker_processes` of its primary. If it has less, Postgres stops its replay, or does not start it.
 
 6. **Watch it.** Add the queries of [Monitoring](#monitoring) to your alerts.
 7. **Pool connections.** Each connection keeps its own map of each cache file that it searched, and some memory for filters.
@@ -28,14 +29,13 @@ calipers.rebuild_wait = '30s'             # for a standby with many queries: see
 A standby gets the index's pages by replication, and makes its cache file itself. This happens in two cases:
 
 - **After new rows, or a `VACUUM`,** on the primary. The standby brings its older file up to date from the index's pages. Searches go on meanwhile, with right rows.
-- **After a new build** (`CREATE INDEX`, `REINDEX`, or an automatic rebuild) on the primary. The standby makes the file from its copy of the table: 11 to 13 seconds for 1 million rows, about 3 minutes for 10 million, longer under load. Until then its
-  searches read the table, or wait for the file.
+- **After a new build** (`CREATE INDEX`, `REINDEX`, or an automatic rebuild) on the primary. The standby makes the file from its copy of the table: 11 to 13 seconds for 1 million rows, about 3 minutes for 10 million, longer under load. Until then a
+  few of its searches read the table, and the others wait. **A search whose `statement_timeout` is shorter than that ends with an error.**
 
 What to do about the second case, from the least to the most:
 
 1. Set `calipers.preload = on`. The standby then starts at once, not at the first query.
-2. Set `calipers.rebuild_wait = '30s'` on a standby with many queries. Searches then wait for the file and leave the CPU to the work. In a test with 300,000 rows and 100 queries a second, the file was ready after 3.2 to 3.6 seconds, not 27 to 32.
-   A search that waits can pass its `statement_timeout`.
+2. Leave `calipers.rebuild_wait` at its default, `-1`. At `0` every search reads the table and takes the CPU from the work: in a test with 500,000 rows and 100 queries a second, the file then took 104 seconds, not 8.
 3. Choose the hour of rebuilds yourself: set `calipers.reindex_growth = 0` and run `REINDEX INDEX CONCURRENTLY` when it is quiet.
 4. Build the index `WITH (codes_in_pages = true)`. The standby is then ready almost at once. The index takes twice the disk, and a build writes WAL as large as the cache file.
 
@@ -47,7 +47,7 @@ A long query on a standby can be cancelled by replay, as with any index: `hot_st
 
 - **`pg_basebackup`, and tools that copy the data directory,** take the cache files too. A restored server uses them, and brings them up to date after the WAL is replayed.
 - **To make backups smaller,** set `calipers.cache_in_backups = off`. A restored server then makes each cache file from the table before its searches are fast.
-- **If a backup takes more than an hour,** raise `calipers.replaced_cache_keep` above its length. If not, the backup can miss a cache file, and the restored server makes it again.
+- **If a backup takes more than an hour,** raise `calipers.replaced_cache_keep` above its length. If not, the backup can miss a cache file, and the restored server makes it again. If an index gets two folds during the backup, it can miss the file all the same.
 - **`pg_dump`** keeps the index's definition and options, not its contents: the restore builds it.
 - **`pg_upgrade`** does not copy cache files. Each index makes its file again from the table. Do this before you let traffic in: see `calipers_rebuild` in [Functions](#functions).
 - **With `calipers.cache_dir` outside the data directory,** backups do not hold the cache files.
@@ -70,7 +70,9 @@ SELECT index::regclass, pg_size_pretty(sum(bytes)) FROM calipers_files() GROUP B
 
 - **When the disk is full,** an insert goes on, and the new rows stay outside the cache file. Searches become slower as those rows grow. The server's log says that the room is missing. A `VACUUM` that must write a whole file fails with `disk_full`.
 - **When the cache does not fit in memory,** searches read from the disk. Build the index with `sketch_dims = 384` for shorter slowest searches. `SELECT calipers_prewarm('items_embedding')` reads a file into memory, after a restart of the machine, say.
-- **When a build needs memory,** it takes about 0.5 kB a row, 400 MB, and 64 MB for each thread after the first. It also writes a temporary file of all vectors (`temp_file_limit` applies). If memory is limited, it uses fewer threads or stops with `out of memory`.
+- **When a build needs memory,** it takes about 0.5 kB a row, 400 MB, and 64 MB for each thread after the first. It also writes a temporary file of all vectors (`temp_file_limit` applies). If the system limits memory strictly (`vm.overcommit_memory = 2`, or an address-space limit), it uses fewer threads or stops with `out of memory`.
+- **When memory runs out,** most allocations of the extension end in an error of one session, but not all: a small one that fails can restart the server, as with any extension in Rust or C++. [Details](internals.md#not-yet). In a container, count the cache files in the memory limit:
+  they are page cache, which the system can drop, but searches then read from the disk.
 - **An idle connection can keep a removed file on the disk** until its next search, or its end. `calipers_files()` lists such files as `removed, still mapped`. Set an idle timeout in your pool.
 
 ## What happens by itself
@@ -167,7 +169,7 @@ A few of them refuse a caller who is not the table's owner if the index has an e
 | Fewer rows than the `LIMIT` | Fewer rows pass the filter, or the others have a NULL or (under cosine) zero vector | Those rows are not in the index. |
 | An insert is refused: the vector is too long | Inner product, and a vector longer than the index admits | Raise `norm_headroom` and `REINDEX`. |
 | `DROP DATABASE` waits, then fails | A worker is connected to it | Try again, or `DROP DATABASE ... WITH (FORCE)`. |
-| `REINDEX` says that the index was made by another version | The format changed between versions | `REINDEX` it: [Upgrading](#upgrading). |
+| Searches and inserts stop with an error that says to `REINDEX` | Another version of the extension made the index, in an older format | `REINDEX` it: [Upgrading](#upgrading). |
 
 ## Upgrading
 

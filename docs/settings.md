@@ -17,7 +17,7 @@ BEGIN; SET LOCAL calipers.recall = 1; COMMIT;  -- for one transaction, when it m
 ```
 
 Start with 0.98, then [measure the recall on your own queries](operations.md#check-the-recall). Set a higher target if your queries are not like your rows (short questions against long texts, for example).
-An index of [sets of vectors](internals.md#sets-and-) does not use this setting. Its searches are exact unless you set `calipers.probes`.
+An index of [sets of vectors](internals.md#sets-and-) does not use this setting. Its searches are exact unless you set `calipers.probes` or `calipers.maxsim_depth`.
 
 ### `calipers.preload`: standbys that are ready before the first query
 
@@ -26,8 +26,10 @@ A standby makes its own cache files. With `calipers.preload`, it makes them as s
 ```ini
 shared_preload_libraries = 'pg_calipers'  # add it to the names that are there
 calipers.preload = on
-max_worker_processes = 18                 # Postgres's default is 8. The extension can use up to 10 more at once
+max_worker_processes = 18                 # Postgres's default is 8: add 10 to what you have
 ```
+
+Restart the standbys before the primary: a standby must have at least the `max_worker_processes` of its primary.
 
 ### `calipers.hide_indexes`: try a new index beside an old one
 
@@ -111,7 +113,7 @@ or from the start if `shared_preload_libraries` has it. `SET` works before that 
 | `calipers.verify_interval` | `1d` | reload | How often each cache file is read whole and checked, with `calipers.preload` on. `0` is never. | Reads of the disk: see the next row. |
 | `calipers.verify_io_limit` | `64MB` | reload | How much that check reads a second. `0` is no limit. | Low: the check takes longer. High: it competes with your queries. |
 | `calipers.max_check_workers` | `2` | reload | Raise it if the server has many databases. | Each uses a slot of `max_worker_processes`. |
-| `calipers.rebuild_wait` | `-1` | session | What a search does while its server makes the cache again. `-1`: a few searches read the table, the others wait. `0`: all read the table. `30s`, say: each waits that long, then reads the table. Set `30s` on a standby with many queries. | A search that waits can pass its `statement_timeout`. A search that reads the table takes CPU from the rebuild. |
+| `calipers.rebuild_wait` | `-1` | session | What a search does while its server makes the cache again. `-1`: `calipers.rebuild_passes` of them read the table, the others wait. `0`: all read the table. `30s`, say: each waits that long, then reads the table. The default fits a busy server. | A search that waits can pass its `statement_timeout`, and then ends with an error. Searches that read the table take CPU from the rebuild. |
 | `calipers.rebuild_passes` | `1` | reload | With `calipers.rebuild_wait` at `-1`: how many searches of one index may read the table at once. | More of them make the rebuild slower. |
 | `calipers.max_rebuild_workers` | `2` | reload | Raise it if a restored server has many indexes to make again. | Each uses a slot of `max_worker_processes`, CPU and disk. |
 | `calipers.rebuild_threads` | `0` | reload | Threads for one rebuild of a cache. `0` takes `max_parallel_maintenance_workers` and one more. | More threads take CPU from queries. |
@@ -140,7 +142,7 @@ Two of them count without a build: `calibrate_with` and `calibrate_k`, from the 
 | `calibrate_with` | not set | A query that returns a sample of your real searches. After each automatic rebuild, the extension measures recall on them. [Details](operations.md#check-the-recall). | One exact search and some approximate ones for each sample. |
 | `calibrate_k` | `10` | The `LIMIT` that `calibrate_with` measures for. | Nothing. |
 | `read_checks` | `true` | Leave it on. A search checks each part of the cache file that it reads, so a damaged disk cannot give wrong rows. | 1% to 8% of the time of a search without a filter. |
-| `int16_basis` | `true` | Leave it on. It keeps a 16-bit copy of a matrix in the cache file, which saves CPU. | 0.8 MB of disk at 768 dimensions. |
+| `int16_basis` | `true` | Leave it on. It keeps a 16-bit copy of a matrix in the cache file, which saves CPU. Only an index built on x86 has it. | 0.8 MB of disk at 768 dimensions. |
 | `codes_in_pages` | `false` | `true` if a standby must search at full speed at once after a `REINDEX`. | Twice the disk, twice the backup, and WAL as large as the cache. |
 | `four_bit_levels` | `false` | `true` if the cache is a little too large for the memory or the disk: it becomes 12% smaller. | Searches in memory take 4% to 12% longer. |
 | `coded_dims` | `0` | For a smaller cache: `384` made it 21% smaller for a 768-dimension set. `0` lets the build choose. | Postgres reads more rows of the table for each search. |

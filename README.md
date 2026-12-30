@@ -32,7 +32,8 @@ To build it yourself, see [From source](#from-source). A managed Postgres usuall
 CREATE TABLE items (id bigint PRIMARY KEY, tenant_id int NOT NULL, embedding halfvec(768) NOT NULL);
 ```
 
-Load your rows, then build the index. Name the operator class of your distance, and after the vector the columns that you filter by:
+Load your rows, then build the index. Name the operator class of your distance, and after the vector the columns that you filter by. (On a table in use, write `CREATE INDEX CONCURRENTLY`, so that
+writes go on meanwhile.)
 
 ```sql
 CREATE INDEX items_embedding ON items USING calipers (embedding halfvec_cosine_ops, tenant_id);
@@ -75,8 +76,8 @@ On 1 million vectors of 768 dimensions, in memory, for one client:
 
 The setting is a target, measured on the index's own rows when it is built. It is not a promise for each query. [Check it on your own queries](docs/operations.md#check-the-recall).
 
-To set it for an application, use its role: `ALTER ROLE app SET calipers.recall = 0.98`. **If you come from pgvector's HNSW, set it before you switch.** HNSW is approximate from the start, so an exact search can be slower than
-what you have now.
+To set it for an application, use its role: `ALTER ROLE app SET calipers.recall = 0.98`. **If the column already has an HNSW index, set it before you build this one.** Postgres usually takes the calipers index as soon as it
+is built, and an exact search can be slower than what you have now. [The guide](docs/switch.md#from-pgvector-in-place) shows how to change over with no such moment.
 
 The other settings have defaults that fit most users. If you run standbys, read [Before you go live](docs/operations.md#before-you-go-live) too: there one more setting matters.
 
@@ -85,7 +86,7 @@ The other settings have defaults that fit most users. If you run standbys, read 
 - **What an index does not hold.** Rows with a NULL vector, and under cosine rows with a zero vector, are not in the index, so a search does not return them.
 - **Disk.** The index is a small part in Postgres's own files, and a cache file under `$PGDATA/pg_calipers`: about 800 bytes a row at 768 dimensions. `pg_total_relation_size` does not count the cache file.
 - **Memory.** Searches are fast when the cache file is in memory. From disk they are slower, and at 10 million vectors the slowest 5% can take longer than with some other indexes.
-- **After a standby gets a new build** (`CREATE INDEX` or `REINDEX` on the primary), it makes its own cache file from the table. Until then its searches read the table: right rows, more slowly.
+- **After a standby gets a new build** (`CREATE INDEX` or `REINDEX` on the primary), it makes its own cache file from the table. Until then its searches read the table or wait. The rows are right.
 - **Size.** 10 million vectors is the largest index we measured. For more, [split the table](docs/shards.md).
 - **Not there:** L1 and Jaccard distance, `sparsevec` of more than 16,000 dimensions, a GPU build, an index on object storage. [All known limits](docs/internals.md#not-yet).
 - **Young.** The version is below 1.0. A new release can ask you to build your indexes again; its notes say so.
