@@ -14514,6 +14514,18 @@ def t_x92_hybrid():
             few = c.execute("SELECT * FROM hybrid_search(3, 'w2', %s, 100)", (q,)).fetchall()
             if sum(r[3] is not None for r in few) != 10 or any(r[3] and r[0] > 500 for r in few):
                 odd.append(("rows with no vector", few[:5]))
+            # (the page's condition that leaves out rows with no vector, in both forms, by an index and by a table read)
+            cond = "AND (embedding <=> $2) < 'NaN'"
+            forms = [block("among").split(" AS\n", 1)[1].replace(" ORDER BY", f" {cond} ORDER BY"), f"SELECT id FROM docs WHERE body ==> $1 {cond} ORDER BY embedding <=> $2 LIMIT 10"]
+            c.execute("UPDATE docs SET embedding = array_fill(0, ARRAY[768])::halfvec WHERE id > 1000; DELETE FROM docs WHERE id < 400")
+            left = [r[0] for r in c.execute("SELECT id FROM docs WHERE id <= 500 AND body ~ '\\m(w2|w3)\\M' ORDER BY embedding <=> %s, id", (q,)).fetchall()]
+            for k, form in enumerate(forms):
+                for off in ("off", "on"):
+                    c.execute(f"SET LOCAL enable_indexscan = {off}; SET LOCAL enable_seqscan = {'on' if off == 'off' else 'off'}")
+                    c.execute(f"PREPARE leave{k}{off}(text, halfvec) AS {form.strip().rstrip(';')}")
+                    got = [r[0] for r in c.execute(f"EXECUTE leave{k}{off}('w2 OR w3', '{q.to_text()}')").fetchall()]
+                    if got != left[:10] or cond not in text_of_page:
+                        odd.append(("rows with no vector left out", k, off, got, left))
             c.execute("ROLLBACK")
         bad = agree(p, 1)
         check("X92 (a2): hybrid_search takes any text: no words leave the vector's list, no vector the words', syntax counts as plain text, and no tenant gives no rows", not odd, f"{odd[:4]}")
