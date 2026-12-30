@@ -27,18 +27,19 @@ CREATE INDEX docs_words ON docs USING bitbm25 (body, tenant) WITH (positions = t
 CREATE INDEX docs_embedding ON docs USING calipers (embedding halfvec_cosine_ops, tenant, id);
 ```
 
-`positions = true` lets a search find `wi-fi` as the word it is, and text without spaces, such as Japanese. Without it such a search gives an error. For English text, also add
+`positions = true` lets a search find `wi-fi` as `wi` with `fi` next to it, and find text without spaces, such as Japanese. Without it such a search gives an error. For English text, also add
 `stemmer = 'en'`, so that `run` finds `running`.
 
 ## A ready function: `hybrid_search`
 
-Copy both functions into your database, and change the names of the table and its columns to yours:
+Copy both functions into your database, and change the names of the table and its columns to yours. If your roles use different search paths, write the schema before
+each name (`public.docs`, `public.any_word`):
 
 ```sql function
 CREATE FUNCTION any_word(words text) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   SELECT '[' || string_agg(bitbm25.maybe_quote(word), ' ') || ']'
-  FROM regexp_split_to_table(words, '\s+') word WHERE word <> ''
+  FROM regexp_split_to_table(words, '\s+|,(?!\d)') word WHERE word <> ''  -- (1,000 stays one word)
 $$;
 
 CREATE FUNCTION hybrid_search(
@@ -69,11 +70,12 @@ Give it the user's words as they typed them, and the vector of the same words fr
 ```sql use
 PREPARE search(int, text, halfvec) AS
 SELECT d.id, d.body, h.score, h.text_rank, h.vector_rank
-FROM hybrid_search($1, $2, $3) h JOIN docs d USING (id) ORDER BY h.score DESC, d.id;
+FROM hybrid_search($1, $2, $3) h JOIN docs d ON d.id = h.id AND d.tenant = $1 ORDER BY h.score DESC, d.id;
 ```
 
 **How it ranks.** BM25 scores and distances have different scales, so the function adds up ranks instead: a row gets `1 / (60 + rank)` from each of the two lists that it is in
-(reciprocal rank fusion). `text_rank` and `vector_rank` tell where a row came from. NULL means that it is not among the first `candidates` of that list.
+(reciprocal rank fusion). `text_rank` and `vector_rank` tell where a row came from. NULL means that it is not among the first rows of that list: `candidates` of them, or `match_count` if
+that is more. BM25 weighs a word by how rare it is in the whole table, all tenants together.
 
 **What it does with odd input**
 
@@ -85,13 +87,18 @@ FROM hybrid_search($1, $2, $3) h JOIN docs d USING (id) ORDER BY h.score DESC, d
 **To change it**
 
 - **No tenants:** take out `for_tenant int,`, `AND d.tenant = for_tenant` and `WHERE d.tenant = for_tenant`.
-- **More filters:** add the same condition to both inner queries, and its column to both indexes. Each index then filters by itself.
-- **One list matters more:** `text_weight => 2`, for example. A weight of 0 leaves a list without influence.
-- **Fewer loose matches:** in place of `any_word(query_text)`, write `('AT LEAST 33% OF ' || any_word(query_text))`. A row then needs a third of the words.
+- **More filters:** add the same condition to both inner queries, and its column to both indexes. Each index then filters by itself, where it supports the type and the condition
+  (see the documents of each extension). Else Postgres checks the rows that the index finds.
+- **One list matters more:** `text_weight => 2`, for example. A weight of 0 does not take a list out: its rows can still fill the last places, with a score of 0. To take a list
+  out, give NULL as its text or its vector.
+- **Fewer loose matches:** in place of `any_word(query_text)`, write `('AT LEAST 33% OF ' || any_word(query_text))`. The text list then takes only rows with a third of the words. The
+  vector list still brings its own rows.
 - **Users who know the query language:** write `query_text` in place of `any_word(query_text)`. Then `cat AND NOT "house cat"` works, and wrong syntax gives an error.
 - **Other vector types:** `vector` in place of `halfvec` works the same way.
 
 **Exact or faster.** The text list is always exact. `calipers.recall` sets the vector list: 1, the default, is exact, and `SET calipers.recall = 0.98` is faster on a large table.
+(`calipers.probes`, if you set it, goes before `calipers.recall`.) Among rows at the same distance, the order is free: if such a group is cut at the end of the vector list,
+any of its rows can be in the list.
 
 **Speed.** Medians in ms on 100,000 rows (768 dimensions, 40 made-up words a row, 5 words a query, one client, prepared statements, 4 virtual processors):
 
@@ -112,7 +119,8 @@ SELECT id FROM docs WHERE id = ANY (ARRAY(SELECT id FROM docs WHERE body ==> $1)
 
 The keyword index finds the ids, and the vector index, which has `id` as a column, searches only those rows. At `calipers.recall` 1 the answer is exact.
 
-The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance. Medians in ms on
+The shorter `WHERE body ==> $1 ORDER BY embedding <=> $2` gives the same rows, but Postgres then sorts every matching row by distance. (If fewer than 10
+rows match, the shorter form also gives those with no vector, at the end.) Medians in ms on
 200,000 rows, one client, other jobs on the machine:
 
 | matching rows | `body ==> $1`, sorted | `id = ANY (...)` | of that, the keyword search |

@@ -9,6 +9,7 @@ Usage: .venv/bin/python -I tests/once.py [test ...]   (default: all)
        .venv/bin/python -I tests/once.py --part 2/6   the second of six parts of all of them, which do not depend on each other
 (.github/workflows/tests.yml shows what a machine needs for them: ONCE_BIN, ONCE_BOTH, ONCE_DATA and a user vecbench.)
 """
+import itertools
 import json, mmap, os, re, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
 
@@ -14463,7 +14464,7 @@ def t_x92_hybrid():
             ask = "SELECT * FROM hybrid_search(%s, %s, %s)"
             alone = [r[0] for r in c.execute(ask, (3, None, q)).fetchall()]
             some = c.execute(ask, (3, "w2 w3", q)).fetchall()
-            for name, text, vec, want in (("NULL text", None, q, alone), ("no text", "", q, alone), ("spaces", " \n\t ", q, alone), ("punctuation", "?! ... --", q, alone),
+            for name, text, vec, want in (("NULL text", None, q, alone), ("no text", "", q, alone), ("spaces", " \n\t ", q, alone), ("punctuation", "?! ... --", q, alone), ("a comma", ",", q, alone), ("commas", "w2,w3", q, None),
                                           ("syntax", 'w2 "(] w3 ^~ \\', q, None), ("a keyword", "w2 AND NOT w3", q, None), ("a quote", "w2' w3; --", q, None),
                                           ("a hyphen", "w2 wi-fi w3", q, None), ("other letters", "w2 東京はどこ? w3", q, None), ("a long text", " ".join(f"w{k}" for k in range(500)), q, []),
                                           ("NULL vector", "w2", None, []), ("zero vector", "w2", zero, []), ("nothing", None, None, [])):
@@ -14480,6 +14481,16 @@ def t_x92_hybrid():
             c.execute("PREPARE again(int, text, halfvec) AS SELECT * FROM hybrid_search($1, $2, $3)")
             if c.execute(f"EXECUTE again(3, 'w2 w3', '{q.to_text()}')").fetchall() != some:
                 odd.append("a generic plan")
+            c.execute("RESET plan_cache_mode")
+            c.execute("SELECT set_config('plan_cache_mode', 'force_custom_plan', false)")
+            for k, text in enumerate([x + y for x in "w2 ,[]()\"\\_^~*?-+/&|=:;.<>'{}%$#@!" for y in [""] + list("w2 ,[]()\"\\_^~*?-+/&|=:;.<>'{}%$#@!")]
+                                     + ["w2 " + " ".join(z) + " w3" for z in itertools.permutations(["AND", "NOT", "NEAR/3", "AT LEAST 2 OF", "IN FIRST 3 WORDS", ",", "TO"], 2)]):
+                try:
+                    hits = c.execute("SELECT count(*), bool_or(body ~ '\\mw2\\M') FROM (SELECT body FROM docs WHERE body ==> any_word(%s) ORDER BY id LIMIT 2000) s", (text,)).fetchone()
+                    if text.startswith("w2 ") and len(text) > 3 and not hits[1]:
+                        odd.append((text, hits))
+                except psycopg.Error as e:
+                    odd.append((text, str(e).split("\n")[0]))
             c.execute("RESET plan_cache_mode")
             words6 = [f"w{k}" for k in range(20, 26)]
             third = {r[0] for r in c.execute("SELECT id FROM docs WHERE body ==> ('AT LEAST 33% OF ' || any_word(%s))".replace("33%", "33%%"), (" ".join(words6),)).fetchall()}
