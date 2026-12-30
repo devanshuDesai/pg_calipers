@@ -87,7 +87,7 @@ upgrading pgvector), and
 cargo-pgrx 0.20.1. It builds and runs
 on Postgres 17 too (`--features pg17`). The code of 0.5.0, which is that of 0.4.0 under the new name, passed the whole `tests/once.py` with
 pgvector 0.8.7: 361 checks on 18.7, and 360 on 17.12, where X68 is skipped (it tests a hook that only 18 has). With pgvector 1.0.0 on 18.7 the 361 checks passed too. 0.6.0 passed it
-with pgvector 0.8.7: 362 checks on 18.7, and 361 on 17 (X68 skipped).
+with pgvector 0.8.7: 362 checks on 18.7, and 361 on 17 (X68 skipped). 0.6.1 passed it on GitHub's machines with pgvector 1.0.0: 379 checks on 18, and 378 on 17 (X68 skipped).
 On 17 the planner never takes a scan with only filter-column quals (Postgres 18 counts disabled
 plan nodes before cost; 17 does not), so the tests that read the cache through one check only the
 answers there:
