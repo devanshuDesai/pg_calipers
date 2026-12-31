@@ -22,8 +22,8 @@ max_worker_processes = 18                 # Postgres's default is 8: add 10 to w
 
    **Restart the standbys first, then the primary.** A standby must have at least the `max_worker_processes` of its primary. If it has less, Postgres stops its replay, or does not start it.
 
-6. **If the index is by inner product,** set the option `norm_headroom` before the build. A row more than 1.1 times as long as the longest row at the build is refused, so its `INSERT` or `UPDATE` fails, and a logical replication subscriber stops at it.
-7. **If you use `SERIALIZABLE`,** set `max_pred_locks_per_transaction = 1024`: [why](internals.md#serializable).
+6. **If the index is by inner product,** set the option `norm_headroom` before the build. A row more than 1.1 times as long as the longest row at the build is refused, so its `INSERT` or `UPDATE` fails, and a logical replication subscriber stops at it. A `REINDEX` by hand sets the limit again from the rows then in the table, so it can also lower it.
+7. **If you use `SERIALIZABLE`,** set `max_pred_locks_per_transaction = 1024`, and `calipers.recall` below 1: [why](internals.md#serializable).
 8. **Watch it.** Add the queries of [Monitoring](#monitoring) to your alerts.
 9. **Pool connections.** Each connection keeps its own map of each cache file that it searched, and some memory for filters.
 
@@ -39,7 +39,7 @@ What to do about the second case, from the least to the most:
 
 1. Set `calipers.preload = on`. The standby then starts at once, not at the first query.
 2. Leave `calipers.rebuild_wait` at its default, `-1`. At `0` every search reads the table and takes the CPU from the work: in a test with 500,000 rows and 100 queries a second, the file then took 104 seconds, not 8.
-3. Choose the hour of rebuilds yourself: set `calipers.reindex_growth = 0` and run `REINDEX INDEX CONCURRENTLY` when it is quiet. Also run it after each large load in the transaction that created or truncated the table: until then, each search reads the whole table.
+3. Choose the hour of rebuilds yourself: set `calipers.reindex_growth = 0` and run `REINDEX INDEX CONCURRENTLY` when it is quiet. Also run it after each large load into an empty table or partition: until then, each search can read the whole table. `calipers_table_reads` lists such an index.
 4. Build the index `WITH (codes_in_pages = true)`. The standby is then ready almost at once. The index takes twice the disk, and a build writes WAL as large as the cache file.
 
 Settings do not reach a standby by replication. Set them there too, `calipers.recall` in `postgresql.conf` included. (`ALTER ROLE` and `ALTER DATABASE` do reach it.)
@@ -154,8 +154,16 @@ It reads the whole cache file, and compares 100 searches with scans of the table
 
 A few of them refuse a caller who is not the table's owner if the index has an expression or a predicate, or the table has row-level security. [Why](internals.md#roles-that-are-not-superusers).
 
-On a **partitioned table**, call them for the index of each partition, not for the table's: that one holds no rows, and most of them stop with an error. `CREATE INDEX CONCURRENTLY` does not work on a partitioned table either (a rule of Postgres):
-[`tools/calipers_migrate.py`](../tools/calipers_migrate.py) builds each partition's index and joins them.
+On a **partitioned table**, call them for the index of each partition, not for the table's: that one holds no rows, and most of them stop with an error. `CREATE INDEX CONCURRENTLY` does not work on a partitioned table either (a rule of Postgres). Build
+each partition's index, then join them:
+
+```sql
+CREATE INDEX docs_v ON ONLY docs USING calipers (embedding halfvec_cosine_ops);   -- the table's: holds no rows, not valid yet
+CREATE INDEX CONCURRENTLY docs_1_v ON docs_1 USING calipers (embedding halfvec_cosine_ops);   -- for each partition
+ALTER INDEX docs_v ATTACH PARTITION docs_1_v;   -- for each partition; after the last one, docs_v is valid
+```
+
+To replace a pgvector index of a partitioned table, [`tools/calipers_migrate.py`](../tools/calipers_migrate.py) does these steps for you.
 
 ## Security
 
@@ -179,6 +187,8 @@ On a **partitioned table**, call them for the index of each partition, not for t
 | Searches and inserts stop with an error that says to `REINDEX` | Another version of the extension made the index, in an older format | `REINDEX` it: [Upgrading](#upgrading). |
 
 ## Upgrading
+
+**From 0.5.0 or earlier, go to [its own steps](#from-050-or-earlier).** The steps here are for 0.6.0 and later: these versions have the same index format.
 
 **With standbys or connection pools, the order matters.** Install the package on every server. Restart the standbys, then the primary. Reconnect the pools. Only then run `ALTER EXTENSION`, on the primary: replication takes it to the standbys. A server or a session
 that still runs the older library stops some queries with `could not find function`, once the catalog is the newer one.
@@ -209,25 +219,34 @@ A search by cosine with a zero query vector now gives rows, with NaN for their d
 A fold (the step that takes new rows into the cache) that is cancelled, or passes `statement_timeout`, while the last of its file goes to the disk now stops there and leaves
 no file. Before, it went on to its end, made the new cache live, and then gave the error. The rows were right in both cases.
 
-### To 0.6.0
+### From 0.5.0 or earlier
 
 0.6.0 marks its index pages and cache files with new names, and there is no update script from an earlier version. The table's rows and pgvector's columns stay as they
-are. Install the package on every server, restart those that preload it, then in each database:
+are. **Drop the extension before you install the new package.** In the other order, each search by distance and each insert stops with an error from the moment that a server
+runs the new library until you drop the extension.
 
-```sql
-DROP EXTENSION pg_calipers CASCADE;   -- drops its indexes too: note their definitions first (pg_indexes)
-CREATE EXTENSION pg_calipers;
-CREATE INDEX docs_embedding ON docs USING calipers (embedding halfvec_cosine_ops, tenant);
-```
+1. Note the definitions of the indexes (`pg_indexes`). Then, in each database of the primary, with the old library still running:
+
+   ```sql
+   DROP EXTENSION pg_calipers CASCADE;   -- drops its indexes too, and all else that uses its types and functions
+   ```
+
+2. Install the package on every server. Restart those that preload it, the standbys first, and reconnect the connection pools.
+3. In each database of the primary, make the extension and the indexes again:
+
+   ```sql
+   CREATE EXTENSION pg_calipers;
+   CREATE INDEX docs_embedding ON docs USING calipers (embedding halfvec_cosine_ops, tenant);
+   ```
 
 Until an index is built again, searches read the table: the same exact rows, more slowly. An index of 0.5.0 that is left as it was gives no wrong rows: each search
 of its table by distance, and each insert into it, stops with an ERROR that says to `REINDEX` it, and `REINDEX` makes it sound. Other reads of the table work. `tests/once.py` V14 does both. From 0.4.0 or earlier, when the extension was named
-pg_proven, do the same with `DROP EXTENSION pg_proven CASCADE`, and write `calipers` for `proven` in the settings, the functions and `USING`.
+pg_proven, do the same with `DROP EXTENSION pg_proven CASCADE`, and write `calipers` for `proven` in the settings (`shared_preload_libraries` too, before the restart), the functions and `USING`.
 
 ### Going back to an earlier build
 
 Between two builds of one format, an index is read both ways, and a rollback needs no step for the indexes. (For the functions, see the end of this section: after a rollback from 0.6.1 to 0.6.0, `==>` queries stop.) (`cache_layout` in `calipers_index_info`
-tells an index's layout, CALIPR08 to CALIPR10.) To go back from 0.6.0 to 0.5.0, build the indexes again.
+tells an index's layout, CALIPR08 to CALIPR10.) To go back from 0.6.0 to 0.5.0, take the steps of [From 0.5.0 or earlier](#from-050-or-earlier) with the older package.
 
 A build that does not know an index's format stops each search by distance of its table with an ERROR, and each insert into its table. The server does not crash and gives no
 wrong rows. A release before 1.0 may change the format again; its notes will say so.

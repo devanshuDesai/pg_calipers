@@ -178,6 +178,10 @@ def run(n, text_of):
         c = n.connect()
         raw = once.psycopg.RawCursor(c)
         count, searches = 0, 0
+        if name == "docs/operations.md":  # (its example of a partitioned table)
+            c.execute("CREATE TABLE docs (id int, embedding halfvec(768)) PARTITION BY RANGE (id)")
+            c.execute("CREATE TABLE docs_1 PARTITION OF docs FOR VALUES FROM (0) TO (1000)")
+            c.execute("INSERT INTO docs SELECT id, embedding FROM items WHERE id < 1000")
         for block in blocks(text_of[name], "sql"):
             if "DROP EXTENSION" in block:  # (V14 of tests/once.py takes this step on an old index)
                 continue
@@ -220,6 +224,9 @@ def run(n, text_of):
                     # (300 photos are few: the planner may read that table)
                     good = "Seq Scan" in by_table and ("photos" in q or "items_embedding" in by_index) and rows and sorted(rows) == sorted(want)
                     ok(f"{name}: {q[:70]}", bool(good), f"{len(rows)} rows")
+                elif "ATTACH PARTITION" in q:
+                    valid = c.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = 'docs_v'::regclass").fetchone()[0]
+                    ok(f"{name}: the index of the partitioned table is valid", valid)
                 elif "calipers_verify(" in q:
                     ok(f"{name}: calipers_verify", len(rows) == 2 and all(r[1] is True for r in rows), str(rows))
                 elif "calipers_table_reads" in q:

@@ -127,9 +127,10 @@ SELECT id FROM photos WHERE faces ==> vquery('"Person A" AND "Person B"', 'peopl
 
 ## Upgrading
 
-Install the new package on every server, standbys too. Restart those that have `pg_calipers` in `shared_preload_libraries`, the standbys first. Reconnect your connection pools. Only then run
-`ALTER EXTENSION pg_calipers UPDATE` in each database of the primary. From 0.5.0 or
-earlier, you build the indexes again. (Up to 0.4.0 the extension was named pg_proven.) [The steps for each version](docs/operations.md#upgrading).
+**From 0.5.0 or earlier, do not start here:** [first drop the extension](docs/operations.md#from-050-or-earlier), or searches and writes stop until you do. You then build the indexes again. (Up to 0.4.0 the extension was named pg_proven.)
+
+From 0.6.0 on, install the new package on every server, standbys too. Restart those that have `pg_calipers` in `shared_preload_libraries`, the standbys first. Reconnect your connection pools. Only then run
+`ALTER EXTENSION pg_calipers UPDATE` in each database of the primary. [The steps for each version](docs/operations.md#upgrading).
 
 ## From source
 
