@@ -23,7 +23,7 @@ max_worker_processes = 18                 # Postgres's default is 8: add 10 to w
    **Restart the standbys first, then the primary.** A standby must have at least the `max_worker_processes` of its primary. If it has less, Postgres stops its replay, or does not start it.
 
 6. **If the index is by inner product,** set the option `norm_headroom` before the build. A row more than 1.1 times as long as the longest row at the build is refused, so its `INSERT` or `UPDATE` fails, and a logical replication subscriber stops at it. A `REINDEX` by hand sets the limit again from the rows then in the table, so it can also lower it.
-7. **If you use `SERIALIZABLE`,** set `max_pred_locks_per_transaction = 1024`, and `calipers.recall` below 1: [why](internals.md#serializable).
+7. **If you use `SERIALIZABLE`,** set `max_pred_locks_per_transaction = 1024`. An exact search without an `=` or `IN` filter on a column of the index still locks the whole index, so more transactions must be tried again. `calipers.recall` below 1 avoids this, but a search can then miss rows: [why](internals.md#serializable).
 8. **Watch it.** Add the queries of [Monitoring](#monitoring) to your alerts.
 9. **Pool connections.** Each connection keeps its own map of each cache file that it searched, and some memory for filters.
 
@@ -241,7 +241,8 @@ runs the new library until you drop the extension.
 
 Until an index is built again, searches read the table: the same exact rows, more slowly. An index of 0.5.0 that is left as it was gives no wrong rows: each search
 of its table by distance, and each insert into it, stops with an ERROR that says to `REINDEX` it, and `REINDEX` makes it sound. Other reads of the table work. `tests/once.py` V14 does both. From 0.4.0 or earlier, when the extension was named
-pg_proven, do the same with `DROP EXTENSION pg_proven CASCADE`, and write `calipers` for `proven` in the settings (`shared_preload_libraries` too, before the restart), the functions and `USING`.
+pg_proven, do the same with `DROP EXTENSION pg_proven CASCADE`, and write `calipers` for `proven` in the settings (`shared_preload_libraries` too, before the restart), the functions and `USING`. When no server runs the old library any more, look for a directory `pg_proven` in the data directory
+of each server. It can still hold old cache files, which nothing uses: delete it.
 
 ### Going back to an earlier build
 
