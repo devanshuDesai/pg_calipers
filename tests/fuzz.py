@@ -495,6 +495,8 @@ def script(P, spec, mode):
         a(osql, "oracle")
     elif form == "filter_dml":
         sql = form_sql(P, spec, spec["q"])
+        # (connection B may hold a row of its for the whole batch: class A4. At connect()'s 20 s, such waits took most of a run on Postgres 18)
+        a("SET LOCAL lock_timeout = '1s'")
         a("SAVEPOINT fzd")
         a("EXPLAIN (FORMAT JSON) " + sql, "explain")
         a(sql, "index")
