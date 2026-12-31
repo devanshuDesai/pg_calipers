@@ -117,7 +117,7 @@ def main():
     c.execute("SET calipers.recall = 1")
     # (two sides that share rows, and rows where a side is NULL: the answer is that of the plain OR, and what the guide warns of is so)
     form, plain = text("filter by either of two columns"), "SELECT id FROM docs WHERE lang = 'fr' OR tags @> '{red}' ORDER BY embedding <=> $1, id LIMIT 10"
-    apart = form.replace("UNION", "UNION ALL").replace("tags @> '{red}'", "tags @> '{red}' AND (lang = 'fr') IS NOT TRUE")  # (README.md: two sides that share no row need no key)
+    apart = form.replace("UNION", "UNION ALL").replace("tags @> '{red}'", "tags @> '{red}' AND (lang = 'fr') IS NOT TRUE")  # (docs/internals.md: two sides that share no row need no key)
     wrong, wrong2, lost, shared, doubled = 0, 0, 0, 0, 0
     for q in qs:
         c.execute("SET calipers.hide_indexes = 'docs_embedding, docs_title'")

@@ -626,6 +626,6 @@ ALTER TABLE docs ADD COLUMN embedding_v2 halfvec(1024);
 
 ### Sets of vectors, and the rest
 
-ColBERT's MaxSim (`<<=>>`) and queries over several named vectors (`==>`) are in the [README](../README.md).
+ColBERT's MaxSim (`<<=>>`) and queries over several named vectors (`==>`) are in [How pg_calipers works](internals.md#sets-and-).
 Quantization needs no choice: the index keeps short codes and checks the full vectors. For recall, set
 `calipers.recall`; `calipers_measure_recall` tells what your own queries get.
